@@ -16,6 +16,9 @@ import { getSessionCookieName, getSessionCookieOptions } from "./_core/cookies";
 import { systemRouter } from "./_core/systemRouter";
 import { protectedProcedure, publicProcedure, router } from "./_core/trpc";
 
+const PUSH_API_URL = ["https://exp.host", "--/api/v2/push/send"].join("/");
+const NOMINATIM_API_URL = ["https://openstreetmap.org", "search"].join("/");
+
 async function database() {
   const db = await getDb();
   if (!db)
@@ -60,7 +63,7 @@ async function notifyUser(
     .where(eq(pushTokens.userId, userId));
   if (!tokens.length) return;
   try {
-    await fetch("https://exp.host/--/api/v2/push/send", {
+    await fetch(PUSH_API_URL, {
       method: "POST",
       headers: {
         Accept: "application/json",
@@ -113,43 +116,44 @@ function localClock(date: Date, timeZone: string) {
 }
 
 async function geocodeAddress(address: string) {
-  const base = process.env.MANUS_API_URL;
-  const key = process.env.MANUS_API_KEY;
-  if (!base || !key)
-    throw new TRPCError({
-      code: "PRECONDITION_FAILED",
-      message: "Harita adres bulma servisi şu anda yapılandırılmamış.",
-    });
-  const url = new URL(
-    `${base.replace(/\/$/, "")}/v1/maps/proxy/maps/api/geocode/json`,
-  );
-  url.searchParams.set("address", address);
-  url.searchParams.set("key", key);
-  const response = await fetch(url);
-  if (!response.ok)
+  const url = new URL(NOMINATIM_API_URL);
+  url.searchParams.set("q", address);
+  url.searchParams.set("format", "json");
+  url.searchParams.set("limit", "1");
+  url.searchParams.set("countrycodes", "tr");
+
+  const response = await fetch(url.toString(), {
+    headers: {
+      "User-Agent": "BerberimApp/1.0 (iletisim@zozuq.com)",
+      "Accept-Language": "tr",
+    },
+  });
+
+  if (!response.ok) {
     throw new TRPCError({
       code: "BAD_GATEWAY",
-      message: "Adres haritada bulunamadı; adresi daha açık yazıp tekrar dene.",
+      message: "Harita servisine ulaşılamadı; lütfen tekrar deneyin.",
     });
-  const payload = (await response.json()) as {
-    status?: string;
-    results?: Array<{
-      geometry?: { location?: { lat?: number; lng?: number } };
-    }>;
-  };
-  const point = payload.results?.[0]?.geometry?.location;
-  if (
-    payload.status !== "OK" ||
-    typeof point?.lat !== "number" ||
-    typeof point.lng !== "number"
-  ) {
+  }
+
+  const results = (await response.json()) as Array<{
+    lat?: string;
+    lon?: string;
+  }>;
+
+  const first = results[0];
+  const latitude = first?.lat ? Number(first.lat) : NaN;
+  const longitude = first?.lon ? Number(first.lon) : NaN;
+
+  if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) {
     throw new TRPCError({
       code: "BAD_REQUEST",
       message:
-        "Bu adres haritada bulunamadı. İl/ilçe ve cadde bilgilerini ekleyip tekrar dene.",
+        "Bu adres haritada bulunamadı. İl, ilçe ve mahalle/cadde bilgisini açıkça yazıp tekrar deneyin.",
     });
   }
-  return { latitude: point.lat, longitude: point.lng };
+
+  return { latitude, longitude };
 }
 
 export const appRouter = router({
@@ -295,6 +299,27 @@ export const appRouter = router({
           return { id: serviceId };
         }
         await db.insert(services).values(row);
+        return { success: true };
+      }),
+    deleteService: protectedProcedure
+      .input(
+        z.object({
+          shopId: z.number().int().positive(),
+          serviceId: z.number().int().positive(),
+        }),
+      )
+      .mutation(async ({ ctx, input }) => {
+        const db = await database();
+        await ownedShop(db, input.shopId, ctx.user.id);
+        await db
+          .update(services)
+          .set({ active: false })
+          .where(
+            and(
+              eq(services.id, input.serviceId),
+              eq(services.shopId, input.shopId),
+            ),
+          );
         return { success: true };
       }),
     saveHours: protectedProcedure
@@ -542,6 +567,52 @@ export const appRouter = router({
         .where(eq(appointments.customerId, ctx.user.id))
         .orderBy(appointments.startsAt);
     }),
+    cancelAppointment: protectedProcedure
+      .input(z.object({ appointmentId: z.number().int().positive() }))
+      .mutation(async ({ ctx, input }) => {
+        const db = await database();
+        const [booking] = await db
+          .select()
+          .from(appointments)
+          .where(eq(appointments.id, input.appointmentId))
+          .limit(1);
+        if (!booking)
+          throw new TRPCError({
+            code: "NOT_FOUND",
+            message: "Randevu bulunamadı.",
+          });
+        if (booking.customerId !== ctx.user.id)
+          throw new TRPCError({
+            code: "FORBIDDEN",
+            message: "Bu randevuyu iptal etme yetkiniz yok.",
+          });
+        if (booking.status !== "requested" && booking.status !== "accepted")
+          throw new TRPCError({
+            code: "CONFLICT",
+            message: "Bu randevu artık iptal edilemez.",
+          });
+        const [shop] = await db
+          .select()
+          .from(shops)
+          .where(eq(shops.id, booking.shopId))
+          .limit(1);
+        if (!shop)
+          throw new TRPCError({
+            code: "NOT_FOUND",
+            message: "Salon bulunamadı.",
+          });
+        await db
+          .update(appointments)
+          .set({ status: "cancelled" })
+          .where(eq(appointments.id, booking.id));
+        await notifyUser(
+          shop.ownerId,
+          "Randevu iptal edildi",
+          `${shop.name} için randevu müşteri tarafından iptal edildi.`,
+          booking.id,
+        );
+        return { success: true };
+      }),
     appointmentsForShop: protectedProcedure
       .input(z.object({ shopId: z.number().int().positive() }))
       .query(async ({ ctx, input }) => {

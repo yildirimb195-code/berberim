@@ -49,19 +49,18 @@ export function ScreenContainer({
 }: ScreenContainerProps) {
   return (
     <View
-      className={cn(
-        "flex-1",
-        "bg-background",
-        containerClassName
-      )}
+      style={{ flex: 1 }}
+      className={cn("flex-1", "bg-background", containerClassName)}
       {...props}
     >
       <SafeAreaView
         edges={edges}
         className={cn("flex-1", safeAreaClassName)}
-        style={style}
+        style={[style, { flex: 1 }]}
       >
-        <View className={cn("flex-1", className)}>{children}</View>
+        <View style={{ flex: 1 }} className={cn("flex-1", className)}>
+          {children}
+        </View>
       </SafeAreaView>
     </View>
   );

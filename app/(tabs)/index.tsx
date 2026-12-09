@@ -1,5 +1,4 @@
 import Constants from "expo-constants";
-import * as Notifications from "expo-notifications";
 import { startOAuthLogin } from "@/constants/oauth";
 import { ScreenContainer } from "@/components/screen-container";
 import { ShopMap } from "@/components/shop-map";
@@ -92,6 +91,7 @@ export default function HomeScreen() {
   const utils = trpc.useUtils();
   const me = trpc.auth.me.useQuery();
   const shopsQuery = trpc.marketplace.listShops.useQuery();
+  const shops = (shopsQuery.data ?? []) as Shop[];
   const myShopsQuery = trpc.marketplace.myShops.useQuery(undefined, {
     enabled: !!me.data,
   });
@@ -309,7 +309,14 @@ export default function HomeScreen() {
       );
       return;
     }
+    if (Constants.executionEnvironment === "storeClient") {
+      show(
+        "Expo Go'da cihaz push bildirimi kullanılamıyor. Uygulama içi bildirimleri kullanabilirsin.",
+      );
+      return;
+    }
     try {
+      const Notifications = await import("expo-notifications");
       const current = await Notifications.getPermissionsAsync();
       const permissions = current.granted
         ? current
@@ -331,9 +338,11 @@ export default function HomeScreen() {
         platform: Platform.OS === "ios" ? "ios" : "android",
       });
       show("Cihaz bildirimleri açıldı.");
-    } catch {
+    } catch (error) {
       show(
-        "Push kurulumu için Expo proje/cihaz kurulumu tamamlanmalı. Uygulama içi bildirimler kullanılabilir.",
+        error instanceof Error
+          ? `Push bildirimi başlatılamadı: ${error.message}`
+          : "Push bildirimi başlatılamadı. Uygulama içi bildirimleri kullanabilirsin.",
       );
     }
   };
@@ -389,13 +398,7 @@ export default function HomeScreen() {
       >
         <View style={styles.header}>
           <View style={styles.brandBlock}>
-            <Text style={styles.kicker}>SALONUN CEPTE</Text>
-            <Image
-              source={require("../../assets/images/zozuq-logo.jpeg")}
-              resizeMode="contain"
-              style={styles.logo}
-              accessibilityLabel="zozuq.com logosu"
-            />
+            <Text style={styles.kicker}>KUAFÖRÜN CEPTE</Text>
           </View>
           <TouchableOpacity
             style={styles.account}
@@ -411,37 +414,63 @@ export default function HomeScreen() {
           </TouchableOpacity>
         </View>
         <View style={styles.hero}>
-          <Text style={styles.heroEyebrow}>KUAFÖRÜNÜ BUL, SAATİNİ SEÇ</Text>
-          <Text style={styles.heroTitle}>
-            Kendine iyi bak.{"\n"}Randevun hazır olsun.
+          <Text style={styles.heroEyebrow}>
+            S I R A   B E K L E M E
           </Text>
-          <Text style={styles.heroSub}>
-            Salonları keşfet, fiyatları incele ve uygun saat için talep gönder.
+          <Text style={styles.heroTitle}>
+            Saatini Seç  /  Randevunu Al
           </Text>
         </View>
         <View style={styles.panel}>
-          <Text style={styles.subheading}>Kendin için salonları keşfet</Text>
-          <View style={styles.inline}>
-            <Choice
-              label="Beyler"
-              selected={selectedAudience === "men"}
+          <View style={styles.audienceChoices}>
+            <TouchableOpacity
+              style={[
+                styles.audienceButton,
+                styles.audienceMen,
+                selectedAudience === "men" && styles.audienceMenSelected,
+              ]}
               onPress={() => {
                 setSelectedAudience("men");
                 setCategoryFilter(null);
                 setSelectedServiceId(null);
                 setSelectedSlot(null);
               }}
-            />
-            <Choice
-              label="Hanımlar"
-              selected={selectedAudience === "women"}
+            >
+              <Text
+                style={[
+                  styles.audienceButtonText,
+                  styles.audienceMenText,
+                  selectedAudience === "men" &&
+                    styles.audienceButtonTextSelected,
+                ]}
+              >
+                BEYLER
+              </Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={[
+                styles.audienceButton,
+                styles.audienceWomen,
+                selectedAudience === "women" && styles.audienceWomenSelected,
+              ]}
               onPress={() => {
                 setSelectedAudience("women");
                 setCategoryFilter(null);
                 setSelectedServiceId(null);
                 setSelectedSlot(null);
               }}
-            />
+            >
+              <Text
+                style={[
+                  styles.audienceButtonText,
+                  styles.audienceWomenText,
+                  selectedAudience === "women" &&
+                    styles.audienceButtonTextSelected,
+                ]}
+              >
+                HANIMLAR
+              </Text>
+            </TouchableOpacity>
           </View>
           <Text style={styles.muted}>
             {selectedAudience === "men"
@@ -477,9 +506,24 @@ export default function HomeScreen() {
             <Text style={styles.noticeText}>{notice} ×</Text>
           </TouchableOpacity>
         )}
+        {me.isError && (
+          <Text style={styles.queryNotice}>
+            Hesap bilgisi şu anda alınamıyor; salonları incelemeye devam
+            edebilirsiniz.
+          </Text>
+        )}
 
         {page === "Salonlar" && (
           <>
+            {shopsQuery.isLoading && (
+              <Text style={styles.queryNotice}>Salonlar yükleniyor...</Text>
+            )}
+            {shopsQuery.isError && (
+              <Text style={styles.queryNotice}>
+                Salon bilgilerine şu anda ulaşılamıyor. Biraz sonra tekrar
+                deneyin.
+              </Text>
+            )}
             <View style={styles.sectionHead}>
               <Text style={styles.heading}>Yakınındaki salonlar</Text>
               <TouchableOpacity
@@ -492,7 +536,7 @@ export default function HomeScreen() {
               </TouchableOpacity>
             </View>
             <ShopMap
-              shops={(shopsQuery.data ?? []) as Shop[]}
+              shops={shops}
               selectedId={selectedShopId}
               onSelect={(shop) => {
                 setSelectedShopId(shop.id);
@@ -500,23 +544,25 @@ export default function HomeScreen() {
                 setSelectedSlot(null);
               }}
             />
-            {(shopsQuery.data ?? []).length === 0 && (
-              <View style={styles.empty}>
-                <Text style={styles.emptyTitle}>İlk salonu sen ekle</Text>
-                <Text style={styles.muted}>
-                  Giriş yapıp “Salonunu aç” ile işletme profilini
-                  oluşturabilirsin.
-                </Text>
-                <Button
-                  title="Salonunu aç"
-                  onPress={() => {
-                    setPage("Salon yönetimi");
-                    if (!me.data) void login();
-                  }}
-                />
-              </View>
-            )}
-            {(shopsQuery.data ?? []).map((shop) => (
+            {!shopsQuery.isLoading &&
+              !shopsQuery.isError &&
+              shops.length === 0 && (
+                <View style={styles.empty}>
+                  <Text style={styles.emptyTitle}>İlk salonu sen ekle</Text>
+                  <Text style={styles.muted}>
+                    Giriş yapıp “Salonunu aç” ile işletme profilini
+                    oluşturabilirsin.
+                  </Text>
+                  <Button
+                    title="Salonunu aç"
+                    onPress={() => {
+                      setPage("Salon yönetimi");
+                      if (!me.data) void login();
+                    }}
+                  />
+                </View>
+              )}
+            {shops.map((shop) => (
               <TouchableOpacity
                 key={shop.id}
                 onPress={() => {
@@ -685,6 +731,23 @@ export default function HomeScreen() {
 
         {page === "Randevular" && (
           <>
+            <View style={styles.membershipCard}>
+              <Text style={styles.membershipEyebrow}>ÜYELİK ÖZETİ</Text>
+              <Text style={styles.membershipTitle}>Üyelik ve Kalan Haklar</Text>
+              <View style={styles.membershipDetails}>
+                <View>
+                  <Text style={styles.membershipLabel}>Aktif Plan</Text>
+                  <Text style={styles.membershipPlan}>Standart Üyelik</Text>
+                </View>
+                <View style={styles.membershipQuota}>
+                  <Text style={styles.membershipLabel}>Kalan Hizmet Hakkı</Text>
+                  <Text style={styles.membershipCount}>3/5</Text>
+                </View>
+              </View>
+              <Text style={styles.membershipNote}>
+                İlk sürümde ödeme entegrasyonu bulunmuyor.
+              </Text>
+            </View>
             <SectionTitle
               title="Randevularım"
               subtitle="Talep, onay ve salon yanıtları"
@@ -1218,9 +1281,32 @@ export default function HomeScreen() {
             )}
           </>
         )}
-        <Text style={styles.footer}>
-          © 2026 zozuq.com · Tüm hakları saklıdır.
-        </Text>
+        {page === "Salon yönetimi" ? (
+          <View style={styles.settingsFooter}>
+            <Image
+              source={require("../../assets/images/zozuq-logo.jpeg")}
+              resizeMode="contain"
+              style={styles.settingsFooterLogo}
+              accessibilityLabel="zozuq.com logosu"
+            />
+            <Text style={styles.footer}>
+              © 2026 zozuq.com · Tüm hakları saklıdır.
+            </Text>
+            <Text style={styles.mapAttribution}>
+              © OpenStreetMap katkıda bulunanlar
+            </Text>
+          </View>
+        ) : (
+          <View style={styles.poweredFooter}>
+            <Text style={styles.poweredText}>Powered by</Text>
+            <Image
+              source={require("../../assets/images/zozuq-logo.jpeg")}
+              resizeMode="contain"
+              style={styles.poweredLogo}
+              accessibilityLabel="zozuq.com logosu"
+            />
+          </View>
+        )}
       </ScrollView>
     </ScreenContainer>
   );
@@ -1327,11 +1413,10 @@ const styles = StyleSheet.create({
   brandBlock: { gap: 3 },
   kicker: {
     color: C.olive,
-    fontSize: 10,
+    fontSize: 15,
     fontWeight: "800",
-    letterSpacing: 1.8,
+    letterSpacing: 1.4,
   },
-  logo: { width: 145, height: 36 },
   account: {
     borderColor: C.line,
     borderWidth: 1,
@@ -1343,24 +1428,35 @@ const styles = StyleSheet.create({
   accountText: { color: C.ink, fontSize: 12, fontWeight: "700" },
   hero: {
     backgroundColor: C.olive,
-    padding: 22,
-    borderRadius: 22,
+    alignItems: "center",
+    justifyContent: "center",
+    paddingVertical: 16,
+    paddingHorizontal: 18,
+    borderRadius: 20,
+    borderWidth: 1,
+    borderColor: "rgba(255,255,255,0.22)",
     marginBottom: 20,
+    shadowColor: "#000",
+    shadowOpacity: 0.12,
+    shadowRadius: 8,
+    shadowOffset: { width: 0, height: 4 },
+    elevation: 3,
   },
   heroEyebrow: {
-    color: "#DDE5D6",
-    fontSize: 9,
+    color: "#F3E9D2",
+    fontSize: 12,
     fontWeight: "800",
-    letterSpacing: 1.4,
+    letterSpacing: 3,
+    textAlign: "center",
+    marginBottom: 6,
   },
   heroTitle: {
-    color: C.white,
-    fontSize: 26,
+    color: "#FFFFFF",
+    fontSize: 19,
     fontWeight: "800",
-    lineHeight: 32,
-    marginTop: 10,
+    letterSpacing: 0.3,
+    textAlign: "center",
   },
-  heroSub: { color: "#E2E8DE", fontSize: 12, lineHeight: 18, marginTop: 8 },
   nav: { flexDirection: "row", flexWrap: "wrap", gap: 7, marginBottom: 18 },
   navItem: {
     paddingVertical: 10,
@@ -1380,6 +1476,17 @@ const styles = StyleSheet.create({
     marginBottom: 12,
   },
   noticeText: { color: C.olive, fontSize: 12, fontWeight: "700" },
+  queryNotice: {
+    color: C.muted,
+    backgroundColor: C.white,
+    borderColor: C.line,
+    borderWidth: 1,
+    borderRadius: 12,
+    padding: 10,
+    marginBottom: 10,
+    fontSize: 11,
+    lineHeight: 16,
+  },
   sectionHead: {
     flexDirection: "row",
     justifyContent: "space-between",
@@ -1401,6 +1508,35 @@ const styles = StyleSheet.create({
     marginBottom: 9,
   },
   link: { color: C.olive, fontSize: 11, fontWeight: "800" },
+  audienceChoices: {
+    flexDirection: "row",
+    justifyContent: "center",
+    alignItems: "center",
+    gap: 12,
+    marginVertical: 8,
+  },
+  audienceButton: {
+    width: 145,
+    minHeight: 54,
+    alignItems: "center",
+    justifyContent: "center",
+    borderRadius: 16,
+    borderWidth: 1,
+  },
+  audienceMen: {
+    backgroundColor: "#E0F2FE",
+    borderColor: "#0369A1",
+  },
+  audienceMenSelected: { backgroundColor: "#0284C7" },
+  audienceWomen: {
+    backgroundColor: "#FCE7F3",
+    borderColor: "#BE185D",
+  },
+  audienceWomenSelected: { backgroundColor: "#DB2777" },
+  audienceButtonText: { color: C.ink, fontSize: 15, fontWeight: "800" },
+  audienceMenText: { color: "#0369A1" },
+  audienceWomenText: { color: "#BE185D" },
+  audienceButtonTextSelected: { color: C.white },
   muted: { color: C.muted, fontSize: 11, lineHeight: 16, marginTop: 4 },
   description: { color: C.ink, fontSize: 12, lineHeight: 18, marginTop: 8 },
   shopCard: {
@@ -1523,6 +1659,55 @@ const styles = StyleSheet.create({
     borderRadius: 13,
     marginBottom: 8,
   },
+  membershipCard: {
+    padding: 16,
+    marginBottom: 14,
+    borderRadius: 17,
+    backgroundColor: "#F1EFE6",
+    borderColor: "#DED9CA",
+    borderWidth: 1,
+  },
+  membershipEyebrow: {
+    color: C.olive,
+    fontSize: 9,
+    fontWeight: "800",
+    letterSpacing: 1.1,
+  },
+  membershipTitle: {
+    color: C.ink,
+    fontSize: 17,
+    fontWeight: "800",
+    marginTop: 6,
+  },
+  membershipDetails: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+    marginTop: 15,
+    paddingTop: 13,
+    borderTopWidth: 1,
+    borderTopColor: "#DED9CA",
+  },
+  membershipLabel: { color: C.muted, fontSize: 10 },
+  membershipPlan: {
+    color: C.ink,
+    fontSize: 13,
+    fontWeight: "700",
+    marginTop: 4,
+  },
+  membershipQuota: { alignItems: "flex-end" },
+  membershipCount: {
+    color: C.olive,
+    fontSize: 20,
+    fontWeight: "800",
+    marginTop: 2,
+  },
+  membershipNote: {
+    color: C.muted,
+    fontSize: 10,
+    lineHeight: 15,
+    marginTop: 12,
+  },
   status: {
     borderRadius: 12,
     paddingVertical: 6,
@@ -1587,11 +1772,32 @@ const styles = StyleSheet.create({
   choiceSelected: { backgroundColor: C.olive, borderColor: C.olive },
   choiceText: { color: C.muted, fontSize: 10, fontWeight: "700" },
   choiceTextSelected: { color: C.white },
+  poweredFooter: {
+    flexDirection: "row",
+    justifyContent: "center",
+    alignItems: "center",
+    gap: 7,
+    marginTop: 27,
+    marginBottom: 10,
+  },
+  poweredText: { color: C.muted, fontSize: 10 },
+  poweredLogo: { width: 78, height: 20 },
+  settingsFooter: {
+    alignItems: "center",
+    marginTop: 27,
+    marginBottom: 10,
+  },
+  settingsFooterLogo: { width: 180, height: 46 },
   footer: {
     textAlign: "center",
     color: C.muted,
     fontSize: 9,
-    marginTop: 27,
+    marginTop: 10,
     letterSpacing: 0.4,
+  },
+  mapAttribution: {
+    color: C.muted,
+    fontSize: 9,
+    marginTop: 5,
   },
 });
