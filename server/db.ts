@@ -1,5 +1,7 @@
+import "dotenv/config";
 import { eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/mysql2";
+import { createPool } from "mysql2";
 import { InsertUser, users } from "../drizzle/schema";
 import { ENV } from "./_core/env";
 
@@ -7,12 +9,17 @@ let _db: ReturnType<typeof drizzle> | null = null;
 
 // Lazily create the drizzle instance so local tooling can run without a DB.
 export async function getDb() {
-  if (!_db && process.env.DATABASE_URL) {
+  const databaseUrl = process.env.DATABASE_URL || ENV.databaseUrl;
+  if (!_db && databaseUrl) {
     try {
-      _db = drizzle(process.env.DATABASE_URL);
-    } catch {
-      console.warn("[Database] Failed to connect");
-      _db = null;
+      const pool = createPool({
+        uri: databaseUrl,
+        ssl: { rejectUnauthorized: true },
+      });
+      _db = drizzle(pool);
+    } catch (error) {
+      console.error("[Database] Failed to initialize connection pool", error);
+      throw error;
     }
   }
   return _db;
@@ -84,7 +91,11 @@ export async function getUserByOpenId(openId: string) {
     return undefined;
   }
 
-  const result = await db.select().from(users).where(eq(users.openId, openId)).limit(1);
+  const result = await db
+    .select()
+    .from(users)
+    .where(eq(users.openId, openId))
+    .limit(1);
 
   return result.length > 0 ? result[0] : undefined;
 }

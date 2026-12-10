@@ -57,7 +57,6 @@ const publicRuntime = {
     process.env.VITE_APP_ID ??
     process.env.EXPO_PUBLIC_APP_ID ??
     "",
-  apiBaseUrl: process.env.EXPO_PUBLIC_API_BASE_URL ?? "",
   mapsApiBaseUrl: process.env.MANUS_API_URL ?? "",
   mapsBrowserKey: process.env.MANUS_API_BROWSER_KEY ?? "",
 };
@@ -106,12 +105,19 @@ const config: ExpoConfig & { logoUrl: string } = {
   },
   web: {
     bundler: "metro",
-    output: "static",
+    output: "server",
     favicon: "./assets/images/kuafor-icon.png",
   },
   plugins: [
     "expo-asset",
     "expo-router",
+    [
+      "expo-location",
+      {
+        locationWhenInUsePermission:
+          "Berberim, salon konumunuzu göstermek ve adresi doldurmak için konumunuzu kullanır.",
+      },
+    ],
     [
       "expo-audio",
       {

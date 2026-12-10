@@ -1,21 +1,25 @@
 import {
   boolean,
+  date,
   double,
   int,
   mysqlEnum,
   mysqlTable,
   text,
   timestamp,
+  uniqueIndex,
   varchar,
 } from "drizzle-orm/mysql-core";
 
 export const users = mysqlTable("users", {
   id: int("id").autoincrement().primaryKey(),
-  openId: varchar("openId", { length: 64 }).notNull().unique(),
+  openId: varchar("openId", { length: 326 }).notNull().unique(),
   name: text("name"),
   email: varchar("email", { length: 320 }),
+  phone: varchar("phone", { length: 32 }),
+  phoneVerified: boolean("phoneVerified").default(false).notNull(),
   loginMethod: varchar("loginMethod", { length: 64 }),
-  role: mysqlEnum("role", ["user", "barber", "admin"])
+  role: mysqlEnum("role", ["user", "barber", "staff", "admin"])
     .default("user")
     .notNull(),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
@@ -39,6 +43,43 @@ export const shops = mysqlTable("shops", {
   createdAt: timestamp("createdAt").defaultNow().notNull(),
   updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
 });
+
+export const barbers = mysqlTable(
+  "barbers",
+  {
+    id: int("id").autoincrement().primaryKey(),
+    shopId: int("shopId")
+      .notNull()
+      .references(() => shops.id, { onDelete: "cascade" }),
+    userId: int("userId").references(() => users.id, { onDelete: "set null" }),
+    name: varchar("name", { length: 160 }).notNull(),
+    title: varchar("title", { length: 120 }),
+    active: boolean("active").default(true).notNull(),
+  },
+  (table) => ({
+    userIdUnique: uniqueIndex("barbers_userId_unique").on(table.userId),
+  }),
+);
+
+export const barberBlockedSlots = mysqlTable(
+  "barber_blocked_slots",
+  {
+    id: int("id").autoincrement().primaryKey(),
+    barberId: int("barberId")
+      .notNull()
+      .references(() => barbers.id, { onDelete: "cascade" }),
+    date: date("date", { mode: "string" }).notNull(),
+    time: varchar("time", { length: 5 }).notNull(),
+    reason: varchar("reason", { length: 120 }).default("Mola").notNull(),
+  },
+  (table) => ({
+    barberDateTimeUnique: uniqueIndex("barber_blocked_slot_unique").on(
+      table.barberId,
+      table.date,
+      table.time,
+    ),
+  }),
+);
 
 export const services = mysqlTable("services", {
   id: int("id").autoincrement().primaryKey(),
@@ -77,6 +118,10 @@ export const appointments = mysqlTable("appointments", {
   serviceId: int("serviceId").references(() => services.id, {
     onDelete: "set null",
   }),
+  barberId: int("barberId").references(() => barbers.id, {
+    onDelete: "set null",
+  }),
+  barberName: varchar("barberName", { length: 160 }),
   serviceName: varchar("serviceName", { length: 160 }).notNull(),
   startsAt: timestamp("startsAt").notNull(),
   durationMinutes: int("durationMinutes").notNull(),

@@ -1,153 +1,463 @@
-import { Image, StyleSheet, Text, TouchableOpacity, View } from "react-native";
+import {
+  type CSSProperties,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import {
+  Modal,
+  Platform,
+  StyleSheet,
+  Text,
+  TouchableOpacity,
+  View,
+} from "react-native";
+import WebView, { type WebViewMessageEvent } from "react-native-webview";
+
+const webMapStyle: CSSProperties = {
+  display: "block",
+  width: "100%",
+  height: "100%",
+  border: 0,
+};
+
+type ShopBarber = {
+  id: number;
+  name: string;
+  title: string | null;
+};
 
 type ShopPin = {
   id: number;
   name: string;
   latitude: number;
   longitude: number;
+  barbers?: ShopBarber[];
 };
+
+type Coordinates = { latitude: number; longitude: number };
 
 type Props = {
   shops: ShopPin[];
   selectedId?: number | null;
+  userLocation?: Coordinates | null;
   onSelect: (shop: ShopPin) => void;
+  onSelectBarber?: (
+    shop: ShopPin,
+    barber: { id: number; name: string },
+  ) => void;
+  compact?: boolean;
 };
 
-const ESRI_TILE_BASE =
-  "https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile";
-
-function latLonToTile(lat: number, lon: number, zoom: number) {
-  const n = Math.pow(2, zoom);
-  const x = ((lon + 180) / 360) * n;
-  const latRad = (lat * Math.PI) / 180;
-  const y =
-    ((1 - Math.log(Math.tan(latRad) + 1 / Math.cos(latRad)) / Math.PI) / 2) * n;
-  return { x, y };
+function serializeForScript(value: unknown) {
+  return JSON.stringify(value)
+    .replace(/</g, "\\u003c")
+    .replace(/\u2028/g, "\\u2028")
+    .replace(/\u2029/g, "\\u2029");
 }
 
-export function ShopMap({ shops, selectedId, onSelect }: Props) {
-  const activeShop = shops.find((s) => s.id === selectedId) ?? shops[0];
-  const center = activeShop ?? { latitude: 40.888, longitude: 29.185 };
-  const zoom = activeShop ? 14 : 13;
-  const centerTile = latLonToTile(center.latitude, center.longitude, zoom);
-  const tileX = Math.floor(centerTile.x);
-  const tileY = Math.floor(centerTile.y);
-  const offsetX = (centerTile.x - tileX) * 256;
-  const offsetY = (centerTile.y - tileY) * 256;
+function createLeafletDocument(
+  shops: ShopPin[],
+  center: Coordinates,
+  userLocation: Coordinates | null,
+) {
+  const shopData = serializeForScript(shops);
+  const initialCenter = serializeForScript([center.latitude, center.longitude]);
+  const userLocationData = serializeForScript(userLocation);
+  const initialZoom = userLocation ? 14 : 5;
 
-  const tiles: Array<{ dx: number; dy: number; url: string }> = [];
-  for (let dx = -1; dx <= 1; dx++) {
-    for (let dy = -1; dy <= 1; dy++) {
-      tiles.push({
-        dx,
-        dy,
-        url: `${ESRI_TILE_BASE}/${zoom}/${tileY + dy}/${tileX + dx}`,
-      });
-    }
-  }
+  return `<!doctype html>
+<html>
+  <head>
+    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+    <style>
+      html, body, #map { width: 100%; height: 100%; margin: 0; padding: 0; }
+      body { overflow: hidden; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+      .leaflet-container { background: #e6e4dd; }
+      .shop-marker-wrap { background: transparent; border: 0; }
+      .shop-marker {
+        display: flex; width: 30px; height: 30px; align-items: center; justify-content: center;
+        border: 2px solid #fff; border-radius: 50%; background: #596b50; color: #fff;
+        box-shadow: 0 2px 6px rgba(0,0,0,.35); font-size: 11px; font-weight: 800;
+      }
+      .shop-marker.selected { background: #243a5e; transform: scale(1.12); }
+      .user-location-icon { background: transparent; border: 0; }
+      .user-location-halo {
+        position: relative; width: 30px; height: 30px; border-radius: 50%;
+        background: rgba(37,99,235,.16);
+      }
+      .user-location-halo::before {
+        content: ""; position: absolute; inset: -4px; border-radius: 50%;
+        background: rgba(37,99,235,.22); animation: location-pulse 1.8s ease-out infinite;
+      }
+      .user-location-dot {
+        position: absolute; top: 7px; left: 7px; width: 16px; height: 16px;
+        border: 3px solid #fff; border-radius: 50%; background: #2563EB;
+        box-shadow: 0 1px 5px rgba(0,0,0,.4);
+      }
+      @keyframes location-pulse {
+        0% { transform: scale(.65); opacity: .8; }
+        100% { transform: scale(1.55); opacity: 0; }
+      }
+      .shop-popup { min-width: 150px; color: #252a24; }
+      .shop-popup-title { display: block; margin-bottom: 7px; font-size: 14px; font-weight: 800; }
+      .barber-list { display: flex; flex-direction: column; gap: 5px; }
+      .barber-row {
+        width: 100%; padding: 5px 7px; border: 0; border-radius: 7px; background: #e9ede5;
+        color: #40563a; text-align: left; font: inherit; font-size: 12px; font-weight: 700;
+      }
+      .empty-barbers { color: #777b72; font-size: 11px; }
+      .leaflet-popup-content { margin: 11px 13px; }
+    </style>
+  </head>
+  <body>
+    <div id="map"></div>
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <script>
+      (function () {
+        var shops = ${shopData};
+        var center = ${initialCenter};
+        var userLocation = ${userLocationData};
+        var markers = {};
+        var map = L.map("map", {
+          center: center,
+          zoom: ${initialZoom},
+          zoomControl: true,
+          dragging: true,
+          touchZoom: true,
+          scrollWheelZoom: false
+        });
+
+        L.tileLayer(
+          "https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}",
+          {
+            maxZoom: 19,
+            attribution: "Tiles &copy; Esri, HERE, Garmin, USGS, and the GIS User Community"
+          }
+        ).addTo(map);
+
+        function sendMessage(message) {
+          var data = JSON.stringify(message);
+          if (window.ReactNativeWebView && window.ReactNativeWebView.postMessage) {
+            window.ReactNativeWebView.postMessage(data);
+          } else if (window.parent !== window) {
+            window.parent.postMessage(data, "*");
+          }
+        }
+
+        function markerIcon(index, selected) {
+          var label = String.fromCharCode(65 + (index % 26));
+          return L.divIcon({
+            className: "shop-marker-wrap",
+            html: '<div class="shop-marker' + (selected ? ' selected' : '') + '">' + label + '</div>',
+            iconSize: [34, 34],
+            iconAnchor: [17, 17]
+          });
+        }
+
+        function escapeHtml(value) {
+          return String(value).replace(/[&<>"']/g, function (character) {
+            return {
+              "&": "&amp;",
+              "<": "&lt;",
+              ">": "&gt;",
+              '"': "&quot;",
+              "'": "&#39;"
+            }[character];
+          });
+        }
+
+        function popupContent(shop) {
+          var barberRows = (shop.barbers || []).map(function (barber) {
+            return '<button class="barber-row" type="button" data-shop-id="' +
+              Number(shop.id) + '" data-barber-id="' + Number(barber.id) +
+              '">└ ✂️ ' + escapeHtml(barber.name) + '</button>';
+          }).join("");
+          return '<div class="shop-popup"><strong class="shop-popup-title">' +
+            escapeHtml(shop.name) + '</strong>' +
+            (barberRows
+              ? '<div class="barber-list">' + barberRows + '</div>'
+              : '<div class="empty-barbers">Henüz usta eklenmemiş.</div>') +
+            '</div>';
+        }
+
+        shops.forEach(function (shop, index) {
+          var marker = L.marker([shop.latitude, shop.longitude], {
+            icon: markerIcon(index, false)
+          }).addTo(map);
+          marker.bindPopup(popupContent(shop));
+          marker.on("click", function () {
+            sendMessage({ type: "shop", shopId: Number(shop.id) });
+          });
+          markers[String(shop.id)] = { marker: marker, index: index };
+        });
+
+        if (userLocation) {
+          var userLatLng = [userLocation.latitude, userLocation.longitude];
+          L.circleMarker(userLatLng, {
+            radius: 21,
+            color: "#2563EB",
+            weight: 1,
+            opacity: 0.28,
+            fillColor: "#2563EB",
+            fillOpacity: 0.16,
+            interactive: false
+          }).addTo(map);
+          L.marker(userLatLng, {
+            icon: L.divIcon({
+              className: "user-location-icon",
+              html: '<div class="user-location-halo"><span class="user-location-dot"></span></div>',
+              iconSize: [30, 30],
+              iconAnchor: [15, 15]
+            }),
+            interactive: false,
+            zIndexOffset: 1000
+          }).addTo(map);
+          map.setView(userLatLng, 14);
+        }
+
+        document.addEventListener("click", function (event) {
+          var target = event.target instanceof Element
+            ? event.target.closest("[data-barber-id]")
+            : null;
+          if (!target) return;
+          event.preventDefault();
+          event.stopPropagation();
+          sendMessage({
+            type: "barber",
+            shopId: Number(target.getAttribute("data-shop-id")),
+            barberId: Number(target.getAttribute("data-barber-id"))
+          });
+        }, true);
+
+        window.berberimSelectShop = function (shopId) {
+          Object.keys(markers).forEach(function (id) {
+            var entry = markers[id];
+            entry.marker.setIcon(markerIcon(entry.index, Number(id) === Number(shopId)));
+          });
+          var selected = markers[String(shopId)];
+          if (shopId === null || shopId === undefined || !selected) {
+            map.closePopup();
+            return;
+          }
+          map.setView(selected.marker.getLatLng(), Math.max(map.getZoom(), 14), {
+            animate: true
+          });
+          selected.marker.openPopup();
+        };
+
+        window.addEventListener("message", function (event) {
+          try {
+            var message = typeof event.data === "string" ? JSON.parse(event.data) : event.data;
+            if (message && message.type === "syncShop") {
+              window.berberimSelectShop(message.shopId);
+            }
+          } catch (_) {}
+        });
+
+        window.addEventListener("resize", function () {
+          map.invalidateSize();
+        });
+        setTimeout(function () { map.invalidateSize(); }, 100);
+      })();
+    </script>
+  </body>
+</html>`;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+export function ShopMap({
+  shops,
+  selectedId,
+  userLocation = null,
+  onSelect,
+  onSelectBarber,
+  compact = false,
+}: Props) {
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const center = useMemo(
+    () => userLocation ?? { latitude: 39, longitude: 35.2 },
+    [userLocation],
+  );
+  const html = useMemo(
+    () => createLeafletDocument(shops, center, userLocation),
+    [shops, center, userLocation],
+  );
+  const selectBarber = useCallback(
+    (shop: ShopPin, barber: Pick<ShopBarber, "id" | "name">) => {
+      if (onSelectBarber) onSelectBarber(shop, barber);
+      else onSelect(shop);
+      setIsFullscreen(false);
+    },
+    [onSelect, onSelectBarber],
+  );
+  const renderMap = (fullscreen: boolean) => (
+    <View
+      style={[
+        styles.map,
+        compact && styles.compactMap,
+        fullscreen && styles.fullscreenMap,
+      ]}
+    >
+      <LeafletCanvas
+        key={fullscreen ? "fullscreen" : "inline"}
+        html={html}
+        shops={shops}
+        selectedId={selectedId}
+        onSelect={onSelect}
+        onSelectBarber={selectBarber}
+      />
+      <TouchableOpacity
+        accessibilityRole="button"
+        accessibilityLabel={fullscreen ? "Haritayı küçült" : "Tam ekran harita"}
+        onPress={() => setIsFullscreen(!fullscreen)}
+        style={[
+          styles.fullscreenButton,
+          fullscreen && styles.fullscreenCloseButton,
+        ]}
+      >
+        <Text style={styles.fullscreenButtonText}>
+          {fullscreen ? "Küçült ✕" : "Tam Ekran ⤢"}
+        </Text>
+      </TouchableOpacity>
+    </View>
+  );
 
   return (
     <View style={styles.wrap}>
-      <View style={styles.map}>
-        <View
-          style={[
-            styles.tileGrid,
-            {
-              transform: [{ translateX: -offsetX }, { translateY: -offsetY }],
-            },
-          ]}
-        >
-          {tiles.map((t) => (
-            <Image
-              key={`${t.dx}_${t.dy}`}
-              source={{ uri: t.url }}
-              style={[
-                styles.tile,
-                {
-                  left: (t.dx + 1) * 256,
-                  top: (t.dy + 1) * 256,
-                },
-              ]}
-            />
-          ))}
-        </View>
+      {renderMap(false)}
 
-        {shops.map((shop, index) => {
-          const shopTile = latLonToTile(shop.latitude, shop.longitude, zoom);
-          const deltaPxX = (shopTile.x - centerTile.x) * 256;
-          const deltaPxY = (shopTile.y - centerTile.y) * 256;
-
-          if (Math.abs(deltaPxX) > 320 || Math.abs(deltaPxY) > 130) {
-            return null;
-          }
-
-          return (
-            <TouchableOpacity
-              key={shop.id}
-              accessibilityRole="button"
-              accessibilityLabel={`${shop.name} salonunu seç`}
-              onPress={() => onSelect(shop)}
-              style={[
-                styles.pin,
-                {
-                  left: "50%",
-                  top: "50%",
-                  transform: [
-                    { translateX: deltaPxX - 15 },
-                    { translateY: deltaPxY - 15 },
-                    ...(selectedId === shop.id ? [{ scale: 1.15 }] : []),
-                  ],
-                },
-                selectedId === shop.id && styles.pinSelected,
-              ]}
-            >
-              <Text style={styles.pinLabel}>
-                {String.fromCharCode(65 + (index % 26))}
-              </Text>
-            </TouchableOpacity>
-          );
-        })}
-
-        {shops.length === 0 && (
-          <View style={styles.emptyMapNotice}>
-            <Text style={styles.emptyMapText}>
-              Salon konumları burada görüntülenecek
-            </Text>
-          </View>
+      <Modal
+        visible={isFullscreen}
+        animationType="slide"
+        presentationStyle="fullScreen"
+        onRequestClose={() => setIsFullscreen(false)}
+      >
+        {isFullscreen && (
+          <View style={styles.fullscreenContainer}>{renderMap(true)}</View>
         )}
-
-        <View style={styles.osmBadge}>
-          <Text style={styles.osmBadgeText}>© Esri</Text>
-        </View>
-      </View>
-
-      {shops.length > 0 && (
-        <View style={styles.pinKey}>
-          {shops.map((shop, index) => (
-            <TouchableOpacity
-              key={shop.id}
-              onPress={() => onSelect(shop)}
-              style={[
-                styles.keyItem,
-                selectedId === shop.id && styles.keySelected,
-              ]}
-            >
-              <Text style={styles.keyLetter}>
-                {String.fromCharCode(65 + (index % 26))}
-              </Text>
-              <Text numberOfLines={1} style={styles.keyName}>
-                {shop.name}
-              </Text>
-            </TouchableOpacity>
-          ))}
-        </View>
-      )}
-
-      <Text style={styles.caption}>
-        Sources: Esri, HERE, Garmin, USGS, OpenStreetMap contributors and the
-        GIS User Community.
-      </Text>
+      </Modal>
     </View>
+  );
+}
+
+function LeafletCanvas({
+  html,
+  shops,
+  selectedId,
+  onSelect,
+  onSelectBarber,
+}: {
+  html: string;
+  shops: ShopPin[];
+  selectedId?: number | null;
+  onSelect: Props["onSelect"];
+  onSelectBarber?: Props["onSelectBarber"];
+}) {
+  const webViewRef = useRef<WebView<object>>(null);
+  const iframeRef = useRef<HTMLIFrameElement>(null);
+  const handleMessageData = useCallback(
+    (data: string) => {
+      let message: unknown;
+      try {
+        message = JSON.parse(data);
+      } catch {
+        return;
+      }
+      if (
+        !isRecord(message) ||
+        typeof message.shopId !== "number" ||
+        !Number.isInteger(message.shopId)
+      ) {
+        return;
+      }
+      const shop = shops.find((item) => item.id === message.shopId);
+      if (!shop) return;
+      if (message.type === "shop") {
+        onSelect(shop);
+        return;
+      }
+      if (
+        message.type === "barber" &&
+        typeof message.barberId === "number" &&
+        shop.barbers?.some((barber) => barber.id === message.barberId)
+      ) {
+        const barber = shop.barbers.find(
+          (item) => item.id === message.barberId,
+        );
+        if (barber && onSelectBarber)
+          onSelectBarber(shop, { id: barber.id, name: barber.name });
+        else onSelect(shop);
+      }
+    },
+    [onSelect, onSelectBarber, shops],
+  );
+  const handleWebViewMessage = useCallback(
+    (event: WebViewMessageEvent) => handleMessageData(event.nativeEvent.data),
+    [handleMessageData],
+  );
+  const syncSelectedShop = useCallback(() => {
+    const shopId = selectedId ?? null;
+    if (Platform.OS === "web") {
+      iframeRef.current?.contentWindow?.postMessage(
+        JSON.stringify({ type: "syncShop", shopId }),
+        "*",
+      );
+      return;
+    }
+    webViewRef.current?.injectJavaScript(
+      `window.berberimSelectShop(${JSON.stringify(shopId)}); true;`,
+    );
+  }, [selectedId]);
+
+  useEffect(() => {
+    if (Platform.OS !== "web") return;
+    const onWindowMessage = (event: MessageEvent) => {
+      if (
+        event.source !== iframeRef.current?.contentWindow ||
+        typeof event.data !== "string"
+      ) {
+        return;
+      }
+      handleMessageData(event.data);
+    };
+    window.addEventListener("message", onWindowMessage);
+    return () => window.removeEventListener("message", onWindowMessage);
+  }, [handleMessageData]);
+
+  useEffect(() => {
+    syncSelectedShop();
+  }, [syncSelectedShop]);
+
+  if (Platform.OS === "web") {
+    return (
+      <iframe
+        ref={iframeRef}
+        title="Salon konumları haritası"
+        srcDoc={html}
+        onLoad={syncSelectedShop}
+        style={webMapStyle}
+      />
+    );
+  }
+  return (
+    <WebView<object>
+      ref={webViewRef}
+      source={{ html }}
+      javaScriptEnabled
+      domStorageEnabled
+      scrollEnabled={false}
+      bounces={false}
+      onMessage={handleWebViewMessage}
+      onLoadEnd={syncSelectedShop}
+      style={styles.nativeMap}
+    />
   );
 }
 
@@ -161,111 +471,29 @@ const styles = StyleSheet.create({
     backgroundColor: "#E6E4DD",
     position: "relative",
   },
-  tileGrid: {
+  compactMap: { height: 145 },
+  fullscreenMap: {
+    flex: 1,
+    height: undefined,
+    borderRadius: 0,
+  },
+  fullscreenContainer: { flex: 1, backgroundColor: "#E6E4DD" },
+  nativeMap: { flex: 1, backgroundColor: "transparent" },
+  fullscreenButton: {
     position: "absolute",
-    left: "50%",
-    top: "50%",
-    marginLeft: -256,
-    marginTop: -256,
-    width: 768,
-    height: 768,
-  },
-  tile: {
-    position: "absolute",
-    width: 256,
-    height: 256,
-  },
-  pin: {
-    position: "absolute",
-    width: 30,
-    height: 30,
-    backgroundColor: "#596B50",
-    borderColor: "white",
-    borderWidth: 2,
-    borderRadius: 16,
-    alignItems: "center",
-    justifyContent: "center",
-    elevation: 4,
-    shadowColor: "#000",
-    shadowOpacity: 0.25,
-    shadowRadius: 3,
-    shadowOffset: { width: 0, height: 2 },
-  },
-  pinSelected: {
-    backgroundColor: "#243A5E",
-  },
-  pinLabel: {
-    color: "white",
-    fontSize: 11,
-    fontWeight: "800",
-  },
-  osmBadge: {
-    position: "absolute",
-    right: 8,
-    bottom: 6,
-    backgroundColor: "rgba(255,255,255,0.85)",
-    paddingHorizontal: 6,
-    paddingVertical: 2,
-    borderRadius: 6,
-  },
-  emptyMapNotice: {
-    position: "absolute",
-    left: 12,
+    top: 12,
     right: 12,
-    top: "45%",
-    alignItems: "center",
+    zIndex: 2,
+    backgroundColor: "rgba(255,255,255,0.95)",
+    borderRadius: 18,
+    paddingHorizontal: 13,
+    paddingVertical: 9,
+    elevation: 4,
   },
-  emptyMapText: {
+  fullscreenCloseButton: { top: 48 },
+  fullscreenButtonText: {
     color: "#252A24",
-    backgroundColor: "rgba(255,255,255,0.9)",
-    borderRadius: 12,
-    overflow: "hidden",
-    paddingHorizontal: 10,
-    paddingVertical: 7,
-    fontSize: 11,
+    fontSize: 13,
     fontWeight: "700",
-  },
-  osmBadgeText: {
-    fontSize: 9,
-    color: "#333",
-    fontWeight: "600",
-  },
-  caption: {
-    color: "#777B72",
-    fontSize: 10,
-    lineHeight: 15,
-  },
-  pinKey: {
-    flexDirection: "row",
-    flexWrap: "wrap",
-    gap: 6,
-  },
-  keyItem: {
-    maxWidth: "48%",
-    minWidth: 90,
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-    borderRadius: 16,
-    paddingHorizontal: 9,
-    paddingVertical: 7,
-    backgroundColor: "white",
-    borderColor: "#E7E4DB",
-    borderWidth: 1,
-  },
-  keySelected: {
-    borderColor: "#596B50",
-    backgroundColor: "#E9EDE5",
-  },
-  keyLetter: {
-    color: "#596B50",
-    fontWeight: "800",
-    fontSize: 10,
-  },
-  keyName: {
-    flexShrink: 1,
-    color: "#252A24",
-    fontWeight: "700",
-    fontSize: 10,
   },
 });

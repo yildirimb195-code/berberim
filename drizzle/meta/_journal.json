@@ -15,6 +15,41 @@
       "when": 1796651937241,
       "tag": "0001_many_black_queen",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "5",
+      "when": 1796826874269,
+      "tag": "0002_enlarge_open_id",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "5",
+      "when": 1796847860017,
+      "tag": "0003_late_ink",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "5",
+      "when": 1796900421515,
+      "tag": "0004_add_barbers_and_appointment_barber",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "5",
+      "when": 1796909408307,
+      "tag": "0005_add_phone_verification",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "5",
+      "when": 1796910728149,
+      "tag": "0006_remarkable_young_avengers",
+      "breakpoints": true
     }
   ]
 }

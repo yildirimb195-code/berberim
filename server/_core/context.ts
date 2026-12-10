@@ -8,7 +8,9 @@ export type TrpcContext = {
   user: User | null;
 };
 
-export async function createContext(opts: CreateExpressContextOptions): Promise<TrpcContext> {
+export async function createContext(
+  opts: CreateExpressContextOptions,
+): Promise<TrpcContext> {
   let user: User | null = null;
 
   try {
@@ -23,4 +25,25 @@ export async function createContext(opts: CreateExpressContextOptions): Promise<
     res: opts.res,
     user,
   };
+}
+
+export async function createFetchContext(
+  request: globalThis.Request,
+): Promise<TrpcContext> {
+  const url = new URL(request.url);
+  const headers: Record<string, string> = {};
+  request.headers.forEach((value, key) => {
+    headers[key] = value;
+  });
+
+  const req = {
+    headers,
+    protocol: url.protocol.slice(0, -1),
+    hostname: url.hostname,
+  } as unknown as CreateExpressContextOptions["req"];
+  const res = {
+    clearCookie: () => undefined,
+  } as unknown as CreateExpressContextOptions["res"];
+
+  return createContext({ req, res } as CreateExpressContextOptions);
 }

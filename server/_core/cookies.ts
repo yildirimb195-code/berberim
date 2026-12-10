@@ -3,7 +3,7 @@ import type { CookieOptions, Request, RequestHandler } from "express";
 import {
   LEGACY_COOKIE_NAME,
   SESSION_COOKIE_SUFFIX,
-} from "../../shared/const.js";
+} from "../../shared/const";
 
 function isSecureRequest(req: Request) {
   if (req.protocol === "https") return true;
