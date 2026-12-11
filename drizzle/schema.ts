@@ -1,5 +1,6 @@
 import {
   boolean,
+  bigint,
   date,
   double,
   int,
@@ -18,6 +19,7 @@ export const users = mysqlTable("users", {
   email: varchar("email", { length: 320 }),
   phone: varchar("phone", { length: 32 }),
   phoneVerified: boolean("phoneVerified").default(false).notNull(),
+  emailVerified: boolean("emailVerified").default(false).notNull(),
   loginMethod: varchar("loginMethod", { length: 64 }),
   role: mysqlEnum("role", ["user", "barber", "staff", "admin"])
     .default("user")
@@ -28,6 +30,29 @@ export const users = mysqlTable("users", {
 });
 export type User = typeof users.$inferSelect;
 export type InsertUser = typeof users.$inferInsert;
+
+export const phoneVerifications = mysqlTable("phone_verifications", {
+  phone: varchar("phone", { length: 32 }).primaryKey(),
+  name: varchar("name", { length: 160 }).notNull(),
+  originalPhone: varchar("originalPhone", { length: 32 }).notNull(),
+  role: mysqlEnum("role", ["user", "barber", "staff"]).notNull(),
+  userId: int("userId"),
+  codeHash: varchar("codeHash", { length: 64 }).notNull(),
+  createdAt: bigint("createdAt", { mode: "number", unsigned: true }).notNull(),
+  expiresAt: bigint("expiresAt", { mode: "number", unsigned: true }).notNull(),
+  attempts: int("attempts", { unsigned: true }).default(0).notNull(),
+});
+
+export const emailVerifications = mysqlTable("email_verifications", {
+  email: varchar("email", { length: 320 }).primaryKey(),
+  name: varchar("name", { length: 160 }).notNull(),
+  phone: varchar("phone", { length: 32 }).notNull(),
+  role: mysqlEnum("role", ["user", "barber", "staff"]).notNull(),
+  codeHash: varchar("codeHash", { length: 64 }).notNull(),
+  createdAt: bigint("createdAt", { mode: "number", unsigned: true }).notNull(),
+  expiresAt: bigint("expiresAt", { mode: "number", unsigned: true }).notNull(),
+  attempts: int("attempts", { unsigned: true }).default(0).notNull(),
+});
 
 export const shops = mysqlTable("shops", {
   id: int("id").autoincrement().primaryKey(),
@@ -54,6 +79,7 @@ export const barbers = mysqlTable(
     userId: int("userId").references(() => users.id, { onDelete: "set null" }),
     name: varchar("name", { length: 160 }).notNull(),
     title: varchar("title", { length: 120 }),
+    phone: varchar("phone", { length: 32 }),
     active: boolean("active").default(true).notNull(),
   },
   (table) => ({

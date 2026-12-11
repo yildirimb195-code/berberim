@@ -1,5 +1,5 @@
 import "dotenv/config";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/mysql2";
 import { createPool } from "mysql2";
 import { InsertUser, users } from "../drizzle/schema";
@@ -23,6 +23,42 @@ export async function getDb() {
     }
   }
   return _db;
+}
+
+export async function ensureBarberPhoneColumn() {
+  const db = await getDb();
+  if (!db) return;
+
+  try {
+    await db.execute(
+      sql`ALTER TABLE \`barbers\` ADD COLUMN \`phone\` varchar(32)`,
+    );
+  } catch (error) {
+    const isDuplicateColumn =
+      typeof error === "object" &&
+      error !== null &&
+      (("code" in error && error.code === "ER_DUP_FIELDNAME") ||
+        ("errno" in error && error.errno === 1060));
+    if (!isDuplicateColumn) throw error;
+  }
+}
+
+export async function ensureEmailVerifiedColumn() {
+  const db = await getDb();
+  if (!db) return;
+
+  try {
+    await db.execute(
+      sql`ALTER TABLE \`users\` ADD COLUMN \`emailVerified\` boolean NOT NULL DEFAULT false`,
+    );
+  } catch (error) {
+    const isDuplicateColumn =
+      typeof error === "object" &&
+      error !== null &&
+      (("code" in error && error.code === "ER_DUP_FIELDNAME") ||
+        ("errno" in error && error.errno === 1060));
+    if (!isDuplicateColumn) throw error;
+  }
 }
 
 export async function upsertUser(user: InsertUser): Promise<void> {

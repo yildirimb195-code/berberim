@@ -44,6 +44,8 @@ type Props = {
   selectedId?: number | null;
   userLocation?: Coordinates | null;
   onSelect: (shop: ShopPin) => void;
+  editable?: boolean;
+  onCoordinatesChange?: (coordinates: Coordinates) => void;
   onSelectBarber?: (
     shop: ShopPin,
     barber: { id: number; name: string },
@@ -62,11 +64,19 @@ function createLeafletDocument(
   shops: ShopPin[],
   center: Coordinates,
   userLocation: Coordinates | null,
+  editable: boolean,
 ) {
   const shopData = serializeForScript(shops);
-  const initialCenter = serializeForScript([center.latitude, center.longitude]);
+  const mapCenter =
+    editable && shops[0]
+      ? { latitude: shops[0].latitude, longitude: shops[0].longitude }
+      : center;
+  const initialCenter = serializeForScript([
+    mapCenter.latitude,
+    mapCenter.longitude,
+  ]);
   const userLocationData = serializeForScript(userLocation);
-  const initialZoom = userLocation ? 14 : 5;
+  const initialZoom = editable || userLocation ? 14 : 5;
 
   return `<!doctype html>
 <html>
@@ -148,6 +158,14 @@ function createLeafletDocument(
           }
         }
 
+        function sendCoordinates(point) {
+          sendMessage({
+            type: "coordinates",
+            latitude: point.lat,
+            longitude: point.lng
+          });
+        }
+
         function markerIcon(index, selected) {
           var label = String.fromCharCode(65 + (index % 26));
           return L.divIcon({
@@ -184,16 +202,37 @@ function createLeafletDocument(
             '</div>';
         }
 
+        var editableMarker = null;
         shops.forEach(function (shop, index) {
           var marker = L.marker([shop.latitude, shop.longitude], {
-            icon: markerIcon(index, false)
+            icon: markerIcon(index, false),
+            draggable: ${editable}
           }).addTo(map);
-          marker.bindPopup(popupContent(shop));
-          marker.on("click", function () {
-            sendMessage({ type: "shop", shopId: Number(shop.id) });
+          if (${editable}) {
+            editableMarker = marker;
+            marker.on("dragend", function (event) {
+              sendCoordinates(event.target.getLatLng());
+            });
+          }
+          if (!${editable}) marker.bindPopup(popupContent(shop));
+          marker.on("click", function (event) {
+            if (${editable}) {
+              L.DomEvent.stopPropagation(event);
+              sendCoordinates(marker.getLatLng());
+            } else {
+              sendMessage({ type: "shop", shopId: Number(shop.id) });
+            }
           });
           markers[String(shop.id)] = { marker: marker, index: index };
         });
+
+        if (${editable}) {
+          map.on("click", function (event) {
+            if (!editableMarker) return;
+            editableMarker.setLatLng(event.latlng);
+            sendCoordinates(event.latlng);
+          });
+        }
 
         if (userLocation) {
           var userLatLng = [userLocation.latitude, userLocation.longitude];
@@ -277,6 +316,8 @@ export function ShopMap({
   selectedId,
   userLocation = null,
   onSelect,
+  editable = false,
+  onCoordinatesChange,
   onSelectBarber,
   compact = false,
 }: Props) {
@@ -286,8 +327,8 @@ export function ShopMap({
     [userLocation],
   );
   const html = useMemo(
-    () => createLeafletDocument(shops, center, userLocation),
-    [shops, center, userLocation],
+    () => createLeafletDocument(shops, center, userLocation, editable),
+    [shops, center, userLocation, editable],
   );
   const selectBarber = useCallback(
     (shop: ShopPin, barber: Pick<ShopBarber, "id" | "name">) => {
@@ -310,7 +351,9 @@ export function ShopMap({
         html={html}
         shops={shops}
         selectedId={selectedId}
+        editable={editable}
         onSelect={onSelect}
+        onCoordinatesChange={onCoordinatesChange}
         onSelectBarber={selectBarber}
       />
       <TouchableOpacity
@@ -351,13 +394,17 @@ function LeafletCanvas({
   html,
   shops,
   selectedId,
+  editable,
   onSelect,
+  onCoordinatesChange,
   onSelectBarber,
 }: {
   html: string;
   shops: ShopPin[];
   selectedId?: number | null;
+  editable: boolean;
   onSelect: Props["onSelect"];
+  onCoordinatesChange?: Props["onCoordinatesChange"];
   onSelectBarber?: Props["onSelectBarber"];
 }) {
   const webViewRef = useRef<WebView<object>>(null);
@@ -370,8 +417,25 @@ function LeafletCanvas({
       } catch {
         return;
       }
+      if (!isRecord(message)) return;
       if (
-        !isRecord(message) ||
+        message.type === "coordinates" &&
+        typeof message.latitude === "number" &&
+        Number.isFinite(message.latitude) &&
+        message.latitude >= -90 &&
+        message.latitude <= 90 &&
+        typeof message.longitude === "number" &&
+        Number.isFinite(message.longitude) &&
+        message.longitude >= -180 &&
+        message.longitude <= 180
+      ) {
+        onCoordinatesChange?.({
+          latitude: message.latitude,
+          longitude: message.longitude,
+        });
+        return;
+      }
+      if (
         typeof message.shopId !== "number" ||
         !Number.isInteger(message.shopId)
       ) {
@@ -396,13 +460,14 @@ function LeafletCanvas({
         else onSelect(shop);
       }
     },
-    [onSelect, onSelectBarber, shops],
+    [onCoordinatesChange, onSelect, onSelectBarber, shops],
   );
   const handleWebViewMessage = useCallback(
     (event: WebViewMessageEvent) => handleMessageData(event.nativeEvent.data),
     [handleMessageData],
   );
   const syncSelectedShop = useCallback(() => {
+    if (editable) return;
     const shopId = selectedId ?? null;
     if (Platform.OS === "web") {
       iframeRef.current?.contentWindow?.postMessage(
@@ -414,7 +479,7 @@ function LeafletCanvas({
     webViewRef.current?.injectJavaScript(
       `window.berberimSelectShop(${JSON.stringify(shopId)}); true;`,
     );
-  }, [selectedId]);
+  }, [editable, selectedId]);
 
   useEffect(() => {
     if (Platform.OS !== "web") return;

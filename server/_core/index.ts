@@ -4,12 +4,15 @@ import { createServer } from "http";
 import { createExpressMiddleware } from "@trpc/server/adapters/express";
 import { registerOAuthRoutes } from "./oauth";
 import { registerStorageProxy } from "./storageProxy";
+import { ensureBarberPhoneColumn, ensureEmailVerifiedColumn } from "../db";
 import { appRouter } from "../routers";
 import { createContext } from "./context";
 import { createCorsMiddleware } from "./cors";
 import { clearLegacySessionCookie } from "./cookies";
 
 async function startServer() {
+  await ensureBarberPhoneColumn();
+  await ensureEmailVerifiedColumn();
   const app = express();
   const server = createServer(app);
 
@@ -40,6 +43,6 @@ async function startServer() {
   });
 }
 
-startServer().catch(() => {
-  console.error("[api] server failed to start");
+startServer().catch((error: unknown) => {
+  console.error("[api] server failed to start", error);
 });

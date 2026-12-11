@@ -31,6 +31,7 @@ type ShopBarber = {
   id: number;
   name: string;
   title: string | null;
+  phone?: string | null;
 };
 type Shop = {
   id: number;
@@ -64,6 +65,15 @@ function getIstanbulToday() {
 
 function getIstanbulWeekday(date: string) {
   return new Date(`${date}T12:00:00+03:00`).getUTCDay();
+}
+
+function getWhatsAppUrl(phone: string, message: string) {
+  let cleanPhone = phone.replace(/\D/g, "");
+  if (cleanPhone.startsWith("00")) cleanPhone = cleanPhone.slice(2);
+  if (cleanPhone.startsWith("0")) cleanPhone = `90${cleanPhone.slice(1)}`;
+  else if (cleanPhone.length === 10) cleanPhone = `90${cleanPhone}`;
+  if (!cleanPhone) return null;
+  return `https://wa.me/${cleanPhone}?text=${encodeURIComponent(message)}`;
 }
 
 function getScheduleTimes(hours?: ScheduleHours) {
@@ -213,7 +223,6 @@ function zodFieldLabel(issue: ZodIssue) {
     case "description":
       return "Salon açıklaması";
     case "phone":
-    case "staffPhone":
       return "Telefon numarası";
     case "email":
       return "E-posta adresi";
@@ -244,15 +253,9 @@ function zodIssueMessage(issue: ZodIssue) {
   const path = Array.isArray(issue.path) ? issue.path : [];
   const isString =
     issue.origin === "string" ||
-    [
-      "name",
-      "address",
-      "description",
-      "phone",
-      "staffPhone",
-      "email",
-      "body",
-    ].some((key) => path.includes(key));
+    ["name", "address", "description", "phone", "email", "body"].some((key) =>
+      path.includes(key),
+    );
 
   if (code === "too_small" && typeof issue.minimum === "number") {
     return `${field} en az ${issue.minimum}${isString ? " karakter" : ""} olmalıdır`;
@@ -321,14 +324,15 @@ export default function HomeScreen() {
   const [loginModalVisible, setLoginModalVisible] = useState(false);
   const [loginForm, setLoginForm] = useState({
     name: "",
+    email: "",
     phone: "",
     role: "user" as "user" | "barber" | "staff",
   });
-  const [phoneVerificationChallenge, setPhoneVerificationChallenge] = useState<{
-    phone: string;
-    code: string;
+  const [emailVerificationChallenge, setEmailVerificationChallenge] = useState<{
+    email: string;
+    deliveryMode: "sent" | "test";
   } | null>(null);
-  const [phoneVerificationCode, setPhoneVerificationCode] = useState("");
+  const [emailVerificationCode, setEmailVerificationCode] = useState("");
   const [selectedAudience, setSelectedAudience] = useState<
     "men" | "women" | null
   >(null);
@@ -358,6 +362,7 @@ export default function HomeScreen() {
     description: "",
     phone: "",
   });
+  const [shopFormShopId, setShopFormShopId] = useState<number | null>(null);
   const [shopCoordinates, setShopCoordinates] = useState<{
     latitude: number;
     longitude: number;
@@ -378,8 +383,7 @@ export default function HomeScreen() {
   });
   const [barberForm, setBarberForm] = useState({
     name: "",
-    title: "",
-    staffPhone: "",
+    phone: "",
   });
   const [editingBarberId, setEditingBarberId] = useState<number | null>(null);
   const [managedBarberId, setManagedBarberId] = useState<number | null>(null);
@@ -389,6 +393,10 @@ export default function HomeScreen() {
     closesAt: "18:00",
     slotMinutes: "30",
   });
+  const [hourFormContext, setHourFormContext] = useState<{
+    shopId: number | null;
+    weekday: string;
+  } | null>(null);
   const [reply, setReply] = useState("");
 
   useEffect(() => {
@@ -426,12 +434,31 @@ export default function HomeScreen() {
         Shop | undefined,
     [shopsQuery.data, selectedShopId],
   );
-  const ownShops = myShopsQuery.data ?? [];
+  const ownShops = useMemo(() => myShopsQuery.data ?? [], [myShopsQuery.data]);
   const ownShop = useMemo(
     () =>
       (ownShops as Shop[]).find((shop) => shop.id === selectedShopId) ??
       (ownShops[0] as Shop | undefined),
     [ownShops, selectedShopId],
+  );
+  const shopFormForDisplay = useMemo(
+    () =>
+      ownShop && shopFormShopId !== ownShop.id
+        ? {
+            name: ownShop.name,
+            address: ownShop.address,
+            description: ownShop.description ?? "",
+            phone: ownShop.phone ?? "",
+          }
+        : shopForm,
+    [ownShop, shopForm, shopFormShopId],
+  );
+  const updateShopForm = useCallback(
+    (field: keyof typeof shopForm, value: string) => {
+      setShopForm({ ...shopFormForDisplay, [field]: value });
+      setShopFormShopId(ownShop?.id ?? null);
+    },
+    [ownShop?.id, shopFormForDisplay],
   );
   const today = getIstanbulToday();
   const staffBarber = myBarberQuery.data;
@@ -454,6 +481,22 @@ export default function HomeScreen() {
     { shopId: detailsShopId ?? 0 },
     { enabled: detailsShopId !== null },
   );
+  const currentShopHours =
+    ownShop && details.data?.shop.id === ownShop.id ? details.data.hours : [];
+  const savedHourForm = currentShopHours.find(
+    (hours) => hours.weekday === Number(hourForm.weekday),
+  );
+  const hourFormForDisplay =
+    ownShop &&
+    hourFormContext?.shopId === ownShop.id &&
+    hourFormContext.weekday === hourForm.weekday
+      ? hourForm
+      : {
+          ...hourForm,
+          opensAt: savedHourForm?.opensAt ?? "09:00",
+          closesAt: savedHourForm?.closesAt ?? "18:00",
+          slotMinutes: String(savedHourForm?.slotMinutes ?? 30),
+        };
   const scheduleBarbers = details.data?.barbers ?? [];
   const managedScheduleBarberId =
     me.data?.role === "staff"
@@ -559,10 +602,10 @@ export default function HomeScreen() {
     onSuccess: async () => {
       setNotice(
         editingBarberId
-          ? "Usta bilgileri ve ekip bağlantısı güncellendi."
+          ? "Usta bilgileri güncellendi."
           : "Usta salon ekibine eklendi.",
       );
-      setBarberForm({ name: "", title: "", staffPhone: "" });
+      setBarberForm({ name: "", phone: "" });
       setEditingBarberId(null);
       await Promise.all([
         utils.marketplace.shopDetails.invalidate(),
@@ -617,12 +660,30 @@ export default function HomeScreen() {
     onError: (error) => show(error.message, "error"),
   });
   const createAppointment = trpc.marketplace.createAppointment.useMutation({
-    onSuccess: async () => {
-      setNotice(
-        "Talebin salona iletildi. Yanıt gelince burada bildirim göreceksin.",
-      );
+    onSuccess: async (booking) => {
+      setNotice("Talebin iletildi. Yanıt gelince burada bildirim göreceksin.");
       setSelectedSlot(null);
       setCustomService("");
+      const whatsAppUrl =
+        booking?.whatsappPhone &&
+        getWhatsAppUrl(
+          booking.whatsappPhone,
+          `Merhaba, ${booking.serviceName} için ${new Date(booking.startsAt).toLocaleString("tr-TR", { dateStyle: "short", timeStyle: "short" })} saatinde randevu talebi oluşturdum. Uygun olduğunuzda onaylayabilir misiniz?`,
+        );
+      if (whatsAppUrl) {
+        void Linking.openURL(whatsAppUrl).catch((error: unknown) => {
+          setNotice(
+            error instanceof Error
+              ? `WhatsApp açılamadı: ${error.message}`
+              : "WhatsApp bağlantısı açılamadı.",
+          );
+          setNoticeTone("error");
+        });
+      } else {
+        setNotice(
+          "Talep uygulama içi bildirim olarak iletildi; telefon numarası kayıtlı değil.",
+        );
+      }
       await utils.marketplace.appointmentsForMe.invalidate();
       await utils.marketplace.myNotifications.invalidate();
     },
@@ -646,9 +707,9 @@ export default function HomeScreen() {
     onError: (error) => show(error.message, "error"),
   });
   const registerPush = trpc.marketplace.registerPushToken.useMutation();
-  const requestPhoneVerification =
-    trpc.auth.requestPhoneVerification.useMutation();
-  const verifyPhoneCode = trpc.auth.verifyPhoneCode.useMutation();
+  const requestEmailVerification =
+    trpc.auth.requestEmailVerification.useMutation();
+  const verifyEmailCode = trpc.auth.verifyEmailCode.useMutation();
   const logout = trpc.auth.logout.useMutation();
   const checkMorningReminder =
     trpc.marketplace.checkMorningReminder.useMutation({
@@ -663,36 +724,6 @@ export default function HomeScreen() {
     });
   const { mutate: requestMorningReminder } = checkMorningReminder;
 
-  useEffect(() => {
-    if (
-      me.data?.role === "barber" &&
-      page === "Salon yönetimi" &&
-      !selectedShopId &&
-      ownShops.length
-    )
-      setSelectedShopId(ownShops[0].id);
-  }, [me.data?.role, page, selectedShopId, ownShops]);
-  useEffect(() => {
-    if (ownShop) {
-      setShopForm({
-        name: ownShop.name,
-        address: ownShop.address,
-        description: ownShop.description ?? "",
-        phone: ownShop.phone ?? "",
-      });
-    }
-  }, [ownShop?.id]);
-  useEffect(() => {
-    const saved = details.data?.hours.find(
-      (hours) => hours.weekday === Number(hourForm.weekday),
-    );
-    setHourForm((current) => ({
-      ...current,
-      opensAt: saved?.opensAt ?? "09:00",
-      closesAt: saved?.closesAt ?? "18:00",
-      slotMinutes: String(saved?.slotMinutes ?? 30),
-    }));
-  }, [ownShop?.id, hourForm.weekday, details.data?.hours]);
   useEffect(() => {
     if (
       (me.data?.role === "barber" || me.data?.role === "staff") &&
@@ -831,7 +862,7 @@ export default function HomeScreen() {
       }
 
       if (address) {
-        setShopForm((current) => ({ ...current, address }));
+        updateShopForm("address", address);
         show("Mevcut konum ve açık adres alındı.");
       } else {
         show(
@@ -849,7 +880,7 @@ export default function HomeScreen() {
     } finally {
       setIsLocationLoading(false);
     }
-  }, [show]);
+  }, [show, updateShopForm]);
   const locationControls = (
     <>
       <TouchableOpacity
@@ -865,20 +896,31 @@ export default function HomeScreen() {
           {isLocationLoading ? "Konum alınıyor…" : "📍 Mevcut Konumumu Kullan"}
         </Text>
       </TouchableOpacity>
-      {locationCoordinates && (
-        <View style={styles.locationPreview}>
-          <Text style={styles.locationCoordinates}>
-            Enlem: {locationCoordinates.latitude.toFixed(5)} · Boylam:{" "}
-            {locationCoordinates.longitude.toFixed(5)}
-          </Text>
-          <ShopMap
-            compact
-            shops={[{ id: -1, name: "Salon konumu", ...locationCoordinates }]}
-            selectedId={-1}
-            onSelect={() => {}}
-          />
-        </View>
-      )}
+      <View style={styles.locationPreview}>
+        <Text style={styles.locationCoordinates}>
+          {locationCoordinates
+            ? `Enlem: ${locationCoordinates.latitude.toFixed(5)} · Boylam: ${locationCoordinates.longitude.toFixed(5)}`
+            : "Haritaya dokunarak salon konumunu seçin."}
+        </Text>
+        <ShopMap
+          compact
+          editable
+          shops={[
+            {
+              id: -1,
+              name: "Salon konumu",
+              ...(locationCoordinates ??
+                userLocation ?? {
+                  latitude: 39,
+                  longitude: 35.2,
+                }),
+            },
+          ]}
+          selectedId={-1}
+          onSelect={() => {}}
+          onCoordinatesChange={setShopCoordinates}
+        />
+      </View>
     </>
   );
   useEffect(() => {
@@ -900,7 +942,7 @@ export default function HomeScreen() {
   }, [
     page,
     me.isLoading,
-    me.data?.id,
+    me.data,
     myShopsQuery.isLoading,
     ownShops.length,
     requestCurrentLocation,
@@ -910,6 +952,7 @@ export default function HomeScreen() {
     if (me.data) {
       setLoginForm({
         name: me.data.name ?? "",
+        email: me.data.email ?? "",
         phone: me.data.phone ?? "",
         role:
           me.data.role === "barber" || me.data.role === "staff"
@@ -917,75 +960,68 @@ export default function HomeScreen() {
             : "user",
       });
     }
-    setPhoneVerificationChallenge(null);
-    setPhoneVerificationCode("");
+    setEmailVerificationChallenge(null);
+    setEmailVerificationCode("");
     setLoginModalVisible(true);
   };
-  const requestPhoneCode = async () => {
+  const requestEmailCode = async () => {
     const name = loginForm.name.trim();
+    const email = loginForm.email.trim();
     const phone = loginForm.phone.trim();
-    if (name.length < 2 || phone.replace(/\D/g, "").length < 10) {
-      show("Ad soyad ve geçerli bir telefon numarası gir.", "error");
+    if (
+      name.length < 2 ||
+      !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ||
+      phone.replace(/\D/g, "").length < 10
+    ) {
+      show("Ad soyad, geçerli e-posta ve telefon numarası gir.", "error");
       return;
     }
 
     try {
-      const challenge = await requestPhoneVerification.mutateAsync({
+      const challenge = await requestEmailVerification.mutateAsync({
         name,
+        email,
         phone,
         role: loginForm.role,
       });
-      setPhoneVerificationChallenge({
-        phone: challenge.phone,
-        code: challenge.code,
+      setEmailVerificationChallenge({
+        email: challenge.email,
+        deliveryMode: challenge.deliveryMode,
       });
-      setPhoneVerificationCode("");
+      setEmailVerificationCode("");
+      if (challenge.deliveryMode === "sent") {
+        show(`6 haneli doğrulama kodu ${challenge.email} adresine gönderildi.`);
+      }
     } catch (error) {
       show(
         error instanceof Error
           ? error.message
-          : "Doğrulama kodu oluşturulamadı. Lütfen tekrar dene.",
+          : "Doğrulama e-postası gönderilemedi. Lütfen tekrar dene.",
         "error",
       );
     }
   };
-  const openWhatsAppVerification = () => {
-    if (!phoneVerificationChallenge) return;
-    const phone = phoneVerificationChallenge.phone.replace(/\D/g, "");
-    const message = encodeURIComponent(
-      `Berberim telefon doğrulama kodum: ${phoneVerificationChallenge.code}`,
-    );
-    void Linking.openURL(`https://wa.me/${phone}?text=${message}`).catch(
-      (error: unknown) =>
-        show(
-          error instanceof Error
-            ? `WhatsApp açılamadı: ${error.message}`
-            : "WhatsApp bağlantısı açılamadı.",
-          "error",
-        ),
-    );
-  };
-  const activateVerifiedAccount = async () => {
-    if (!phoneVerificationChallenge || !/^\d{6}$/.test(phoneVerificationCode)) {
+  const activateEmailVerifiedAccount = async () => {
+    if (!emailVerificationChallenge || !/^\d{6}$/.test(emailVerificationCode)) {
       show("6 haneli doğrulama kodunu gir.", "error");
       return;
     }
     try {
-      const result = await verifyPhoneCode.mutateAsync({
-        phone: phoneVerificationChallenge.phone,
-        code: phoneVerificationCode,
+      const result = await verifyEmailCode.mutateAsync({
+        email: emailVerificationChallenge.email,
+        code: emailVerificationCode,
       });
       await Auth.setSessionToken(result.token);
       await me.refetch({ throwOnError: true });
       setLoginModalVisible(false);
-      setPhoneVerificationChallenge(null);
-      setPhoneVerificationCode("");
+      setEmailVerificationChallenge(null);
+      setEmailVerificationCode("");
       show(`Hoş geldin, ${result.user.name ?? loginForm.name.trim()}.`);
     } catch (error) {
       show(
         error instanceof Error
           ? error.message
-          : "Telefon doğrulanamadı. Lütfen tekrar dene.",
+          : "E-posta doğrulanamadı. Lütfen tekrar dene.",
         "error",
       );
     }
@@ -1042,36 +1078,36 @@ export default function HomeScreen() {
       void login();
       return;
     }
-    if (!me.data.phoneVerified) {
+    if (!me.data.emailVerified && !me.data.phoneVerified) {
       login();
-      show("Salon açmak için önce telefon numaranı doğrula.", "error");
+      show("Salon açmak için önce e-posta adresini doğrula.", "error");
       return;
     }
-    const phone = shopForm.phone.trim();
+    const phone = shopFormForDisplay.phone.trim();
     if (phone.length < 10) {
       show("Telefon numarası en az 10 karakter olmalıdır.", "error");
       return;
     }
     createShop.mutate({
-      name: shopForm.name.trim(),
-      address: shopForm.address.trim(),
-      description: shopForm.description,
+      name: shopFormForDisplay.name.trim(),
+      address: shopFormForDisplay.address.trim(),
+      description: shopFormForDisplay.description,
       phone,
       latitude: locationCoordinates?.latitude,
       longitude: locationCoordinates?.longitude,
     });
   };
   const updateSalon = (shopId: number) => {
-    const phone = shopForm.phone.trim();
+    const phone = shopFormForDisplay.phone.trim();
     if (phone.length < 10) {
       show("Telefon numarası en az 10 karakter olmalıdır.", "error");
       return;
     }
     updateShop.mutate({
       shopId,
-      name: shopForm.name.trim(),
-      address: shopForm.address.trim(),
-      description: shopForm.description,
+      name: shopFormForDisplay.name.trim(),
+      address: shopFormForDisplay.address.trim(),
+      description: shopFormForDisplay.description,
       phone,
       latitude: locationCoordinates?.latitude,
       longitude: locationCoordinates?.longitude,
@@ -1084,9 +1120,9 @@ export default function HomeScreen() {
       void login();
       return;
     }
-    if (!me.data.phoneVerified) {
+    if (!me.data.emailVerified && !me.data.phoneVerified) {
       login();
-      show("Randevu almak için önce telefon numaranı doğrula.", "error");
+      show("Randevu almak için önce e-posta adresini doğrula.", "error");
       return;
     }
     if (hasPendingBooking || isCheckingPendingBooking) {
@@ -1155,16 +1191,11 @@ export default function HomeScreen() {
   };
 
   const openWhatsApp = (phone: string, message: string) => {
-    let cleanPhone = phone.replace(/\D/g, "");
-    if (cleanPhone.startsWith("00")) cleanPhone = cleanPhone.slice(2);
-    if (cleanPhone.startsWith("0")) cleanPhone = `90${cleanPhone.slice(1)}`;
-    else if (cleanPhone.length === 10) cleanPhone = `90${cleanPhone}`;
-    if (!cleanPhone) {
-      show("Müşterinin geçerli telefon numarası bulunamadı.", "error");
+    const url = getWhatsAppUrl(phone, message);
+    if (!url) {
+      show("Geçerli telefon numarası bulunamadı.", "error");
       return;
     }
-    const encodedMessage = encodeURIComponent(message);
-    const url = "https://" + "wa.me/" + cleanPhone + "?text=" + encodedMessage;
     void Linking.openURL(url).catch((error: unknown) =>
       show(
         error instanceof Error
@@ -1534,7 +1565,7 @@ export default function HomeScreen() {
                       onPress={() => openDirections(selectedShop)}
                     >
                       <Text style={styles.secondaryText}>
-                        Google Maps'te yol tarifi ↗
+                        Google Maps&apos;te yol tarifi ↗
                       </Text>
                     </TouchableOpacity>
                     <Text style={styles.subheading}>
@@ -1747,22 +1778,23 @@ export default function HomeScreen() {
                     </View>
                     <StatusChip status={booking.status} />
                   </TouchableOpacity>
-                  {booking.status === "accepted" && booking.shopPhone && (
-                    <TouchableOpacity
-                      accessibilityRole="button"
-                      style={styles.whatsAppButton}
-                      onPress={() =>
-                        openWhatsApp(
-                          booking.shopPhone ?? "",
-                          `Merhaba ${booking.shopName}, ${booking.serviceName} için ${new Date(booking.startsAt).toLocaleString("tr-TR", { dateStyle: "short", timeStyle: "short" })} tarihli onaylı randevum hakkında yazıyorum.`,
-                        )
-                      }
-                    >
-                      <Text style={styles.whatsAppButtonText}>
-                        Salona WhatsApp&apos;tan Yaz (wa.me)
-                      </Text>
-                    </TouchableOpacity>
-                  )}
+                  {booking.status === "accepted" &&
+                    (booking.whatsappPhone || booking.shopPhone) && (
+                      <TouchableOpacity
+                        accessibilityRole="button"
+                        style={styles.whatsAppButton}
+                        onPress={() =>
+                          openWhatsApp(
+                            booking.whatsappPhone || booking.shopPhone || "",
+                            `Merhaba ${booking.shopName}, ${booking.serviceName} için ${new Date(booking.startsAt).toLocaleString("tr-TR", { dateStyle: "short", timeStyle: "short" })} tarihli onaylı randevum hakkında yazıyorum.`,
+                          )
+                        }
+                      >
+                        <Text style={styles.whatsAppButtonText}>
+                          Salona WhatsApp&apos;tan Yaz (wa.me)
+                        </Text>
+                      </TouchableOpacity>
+                    )}
                 </View>
               ))
             )}
@@ -1974,28 +2006,26 @@ export default function HomeScreen() {
                   <View style={styles.panel}>
                     <Text style={styles.subheading}>İşletme profili</Text>
                     <TextInput
-                      value={shopForm.name}
-                      onChangeText={(name) =>
-                        setShopForm({ ...shopForm, name })
-                      }
+                      value={shopFormForDisplay.name}
+                      onChangeText={(name) => updateShopForm("name", name)}
                       placeholder="Salon adı"
                       placeholderTextColor="#8C9187"
                       style={styles.input}
                     />
                     {locationControls}
                     <TextInput
-                      value={shopForm.address}
+                      value={shopFormForDisplay.address}
                       onChangeText={(address) =>
-                        setShopForm({ ...shopForm, address })
+                        updateShopForm("address", address)
                       }
                       placeholder="Açık adres (il, ilçe, mahalle)"
                       placeholderTextColor="#8C9187"
                       style={styles.input}
                     />
                     <TextInput
-                      value={shopForm.description}
+                      value={shopFormForDisplay.description}
                       onChangeText={(description) =>
-                        setShopForm({ ...shopForm, description })
+                        updateShopForm("description", description)
                       }
                       placeholder="Salon açıklaması"
                       placeholderTextColor="#8C9187"
@@ -2003,10 +2033,8 @@ export default function HomeScreen() {
                       style={[styles.input, styles.multiline]}
                     />
                     <TextInput
-                      value={shopForm.phone}
-                      onChangeText={(phone) =>
-                        setShopForm({ ...shopForm, phone })
-                      }
+                      value={shopFormForDisplay.phone}
+                      onChangeText={(phone) => updateShopForm("phone", phone)}
                       placeholder="Telefon numarası (zorunlu, 05XX XXX XX XX)"
                       placeholderTextColor="#8C9187"
                       style={styles.input}
@@ -2034,28 +2062,26 @@ export default function HomeScreen() {
                         Salon profilini düzenle
                       </Text>
                       <TextInput
-                        value={shopForm.name}
-                        onChangeText={(name) =>
-                          setShopForm({ ...shopForm, name })
-                        }
+                        value={shopFormForDisplay.name}
+                        onChangeText={(name) => updateShopForm("name", name)}
                         placeholder="Salon adı"
                         placeholderTextColor="#8C9187"
                         style={styles.input}
                       />
                       {locationControls}
                       <TextInput
-                        value={shopForm.address}
+                        value={shopFormForDisplay.address}
                         onChangeText={(address) =>
-                          setShopForm({ ...shopForm, address })
+                          updateShopForm("address", address)
                         }
                         placeholder="Açık adres (il, ilçe, mahalle)"
                         placeholderTextColor="#8C9187"
                         style={styles.input}
                       />
                       <TextInput
-                        value={shopForm.description}
+                        value={shopFormForDisplay.description}
                         onChangeText={(description) =>
-                          setShopForm({ ...shopForm, description })
+                          updateShopForm("description", description)
                         }
                         placeholder="Salon açıklaması"
                         placeholderTextColor="#8C9187"
@@ -2063,10 +2089,8 @@ export default function HomeScreen() {
                         style={[styles.input, styles.multiline]}
                       />
                       <TextInput
-                        value={shopForm.phone}
-                        onChangeText={(phone) =>
-                          setShopForm({ ...shopForm, phone })
-                        }
+                        value={shopFormForDisplay.phone}
+                        onChangeText={(phone) => updateShopForm("phone", phone)}
                         placeholder="Telefon numarası (zorunlu)"
                         placeholderTextColor="#8C9187"
                         style={styles.input}
@@ -2161,26 +2185,32 @@ export default function HomeScreen() {
                         style={styles.input}
                       />
                       <View style={styles.inline}>
-                        <TextInput
-                          value={serviceForm.price}
-                          onChangeText={(price) =>
-                            setServiceForm({ ...serviceForm, price })
-                          }
-                          placeholder="Fiyat (₺)"
-                          placeholderTextColor="#8C9187"
-                          keyboardType="decimal-pad"
-                          style={[styles.input, { flex: 1 }]}
-                        />
-                        <TextInput
-                          value={serviceForm.duration}
-                          onChangeText={(duration) =>
-                            setServiceForm({ ...serviceForm, duration })
-                          }
-                          placeholder="Süre (dakika)"
-                          placeholderTextColor="#8C9187"
-                          keyboardType="number-pad"
-                          style={[styles.input, { flex: 1 }]}
-                        />
+                        <View style={[styles.inputWithSuffix, { flex: 1 }]}>
+                          <TextInput
+                            value={serviceForm.price}
+                            onChangeText={(price) =>
+                              setServiceForm({ ...serviceForm, price })
+                            }
+                            placeholder="Fiyat"
+                            placeholderTextColor="#8C9187"
+                            keyboardType="decimal-pad"
+                            style={styles.suffixInput}
+                          />
+                          <Text style={styles.inputSuffix}>₺</Text>
+                        </View>
+                        <View style={[styles.inputWithSuffix, { flex: 1 }]}>
+                          <TextInput
+                            value={serviceForm.duration}
+                            onChangeText={(duration) =>
+                              setServiceForm({ ...serviceForm, duration })
+                            }
+                            placeholder="Süre"
+                            placeholderTextColor="#8C9187"
+                            keyboardType="number-pad"
+                            style={styles.suffixInput}
+                          />
+                          <Text style={styles.inputSuffix}>dk.</Text>
+                        </View>
                       </View>
                       <Button
                         title={
@@ -2245,23 +2275,11 @@ export default function HomeScreen() {
                         style={styles.input}
                       />
                       <TextInput
-                        value={barberForm.title}
-                        onChangeText={(title) =>
-                          setBarberForm((current) => ({ ...current, title }))
+                        value={barberForm.phone}
+                        onChangeText={(phone) =>
+                          setBarberForm((current) => ({ ...current, phone }))
                         }
-                        placeholder="Unvan (isteğe bağlı)"
-                        placeholderTextColor="#8C9187"
-                        style={styles.input}
-                      />
-                      <TextInput
-                        value={barberForm.staffPhone}
-                        onChangeText={(staffPhone) =>
-                          setBarberForm((current) => ({
-                            ...current,
-                            staffPhone,
-                          }))
-                        }
-                        placeholder="Usta hesabının doğrulanmış telefonu (isteğe bağlı)"
+                        placeholder="Usta Telefon Numarası (isteğe bağlı, 05XX...)"
                         placeholderTextColor="#8C9187"
                         keyboardType="phone-pad"
                         style={styles.input}
@@ -2279,8 +2297,7 @@ export default function HomeScreen() {
                             shopId: ownShop.id,
                             barberId: editingBarberId ?? undefined,
                             name: barberForm.name,
-                            title: barberForm.title || undefined,
-                            staffPhone: barberForm.staffPhone || undefined,
+                            phone: barberForm.phone || undefined,
                           })
                         }
                       />
@@ -2300,8 +2317,7 @@ export default function HomeScreen() {
                               setEditingBarberId(barber.id);
                               setBarberForm({
                                 name: barber.name,
-                                title: barber.title ?? "",
-                                staffPhone: "",
+                                phone: barber.phone ?? "",
                               });
                             }}
                             style={styles.barberEditButton}
@@ -2333,40 +2349,55 @@ export default function HomeScreen() {
                             key={day}
                             label={day.slice(0, 3)}
                             selected={hourForm.weekday === String(index)}
-                            onPress={() =>
-                              setHourForm({
-                                ...hourForm,
-                                weekday: String(index),
-                              })
-                            }
+                            onPress={() => {
+                              const weekday = String(index);
+                              if (hourForm.weekday === weekday) return;
+                              setHourForm({ ...hourForm, weekday });
+                              setHourFormContext(null);
+                            }}
                           />
                         ))}
                       </View>
                       <View style={styles.inline}>
                         <TextInput
-                          value={hourForm.opensAt}
-                          onChangeText={(opensAt) =>
-                            setHourForm({ ...hourForm, opensAt })
-                          }
+                          value={hourFormForDisplay.opensAt}
+                          onChangeText={(opensAt) => {
+                            setHourForm({ ...hourFormForDisplay, opensAt });
+                            setHourFormContext({
+                              shopId: ownShop.id,
+                              weekday: hourFormForDisplay.weekday,
+                            });
+                          }}
                           placeholder="Açılış saati (09:00)"
                           placeholderTextColor="#8C9187"
                           style={[styles.input, { flex: 1 }]}
                         />
                         <TextInput
-                          value={hourForm.closesAt}
-                          onChangeText={(closesAt) =>
-                            setHourForm({ ...hourForm, closesAt })
-                          }
+                          value={hourFormForDisplay.closesAt}
+                          onChangeText={(closesAt) => {
+                            setHourForm({ ...hourFormForDisplay, closesAt });
+                            setHourFormContext({
+                              shopId: ownShop.id,
+                              weekday: hourFormForDisplay.weekday,
+                            });
+                          }}
                           placeholder="Kapanış saati (18:00)"
                           placeholderTextColor="#8C9187"
                           style={[styles.input, { flex: 1 }]}
                         />
                       </View>
                       <TextInput
-                        value={hourForm.slotMinutes}
-                        onChangeText={(slotMinutes) =>
-                          setHourForm({ ...hourForm, slotMinutes })
-                        }
+                        value={hourFormForDisplay.slotMinutes}
+                        onChangeText={(slotMinutes) => {
+                          setHourForm({
+                            ...hourFormForDisplay,
+                            slotMinutes,
+                          });
+                          setHourFormContext({
+                            shopId: ownShop.id,
+                            weekday: hourFormForDisplay.weekday,
+                          });
+                        }}
                         placeholder="Randevu aralığı (dakika, ör. 30)"
                         placeholderTextColor="#8C9187"
                         keyboardType="number-pad"
@@ -2377,10 +2408,10 @@ export default function HomeScreen() {
                         onPress={() =>
                           saveHours.mutate({
                             shopId: ownShop.id,
-                            weekday: Number(hourForm.weekday),
-                            opensAt: hourForm.opensAt,
-                            closesAt: hourForm.closesAt,
-                            slotMinutes: Number(hourForm.slotMinutes),
+                            weekday: Number(hourFormForDisplay.weekday),
+                            opensAt: hourFormForDisplay.opensAt,
+                            closesAt: hourFormForDisplay.closesAt,
+                            slotMinutes: Number(hourFormForDisplay.slotMinutes),
                           })
                         }
                       />
@@ -2456,11 +2487,11 @@ export default function HomeScreen() {
               <View style={styles.loginModalHeader}>
                 <View style={styles.loginModalTitleBlock}>
                   <Text style={styles.loginModalEyebrow}>
-                    BERBERİM&apos;E KATIL
+                    KUAFÖRÜM&apos;E KATIL
                   </Text>
                   <Text style={styles.loginModalTitle}>
-                    {phoneVerificationChallenge
-                      ? "Telefon doğrulaması"
+                    {emailVerificationChallenge
+                      ? "E-posta doğrulaması"
                       : "Hesabınla devam et"}
                   </Text>
                 </View>
@@ -2472,11 +2503,11 @@ export default function HomeScreen() {
                   <Text style={styles.loginModalCloseText}>×</Text>
                 </TouchableOpacity>
               </View>
-              <Text style={styles.loginModalHint}>
-                {phoneVerificationChallenge
-                  ? "WhatsApp mesajını gönderdikten sonra 6 haneli kodu girerek hesabını etkinleştir."
-                  : "Randevu almak veya salonunu yönetmek için bilgilerini gir."}
-              </Text>
+              {!emailVerificationChallenge && (
+                <Text style={styles.loginModalHint}>
+                  Randevu almak veya salonunu yönetmek için bilgilerini gir.
+                </Text>
+              )}
               {!!notice && noticeTone === "error" && (
                 <View style={[styles.notice, styles.noticeError]}>
                   <Text style={[styles.noticeText, styles.noticeErrorText]}>
@@ -2484,60 +2515,50 @@ export default function HomeScreen() {
                   </Text>
                 </View>
               )}
-              {phoneVerificationChallenge ? (
+              {emailVerificationChallenge ? (
                 <>
-                  <Text style={styles.phoneVerificationHint}>
-                    Bu prototipte kod WhatsApp mesaj taslağına eklenir. WhatsApp
-                    açıldığında mesajı göndermen gerekir. Sunucu tarafında OTP
-                    sağlayıcısı bağlı olmadığı için bu, telefon sahipliğini
-                    gerçek anlamda doğrulamaz.
+                  <Text style={styles.emailVerificationHint}>
+                    {emailVerificationChallenge.deliveryMode === "test"
+                      ? "Doğrulama kodu oluşturuldu (test modunda kod sunucu terminaline yazdırıldı)"
+                      : `${emailVerificationChallenge.email} adresine gönderilen 6 haneli kodu girerek hesabınızı doğrulayın.`}
                   </Text>
-                  <TouchableOpacity
-                    accessibilityRole="button"
-                    onPress={openWhatsAppVerification}
-                    style={[styles.button, styles.whatsAppButton]}
-                  >
-                    <Text style={styles.buttonText}>
-                      WhatsApp&apos;ı Aç ve Kodu Gönder
-                    </Text>
-                  </TouchableOpacity>
                   <TextInput
                     autoComplete="one-time-code"
                     keyboardType="number-pad"
                     maxLength={6}
                     onChangeText={(value) =>
-                      setPhoneVerificationCode(
+                      setEmailVerificationCode(
                         value.replace(/\D/g, "").slice(0, 6),
                       )
                     }
                     placeholder="6 haneli doğrulama kodu"
                     placeholderTextColor="#8C9187"
                     style={styles.input}
-                    value={phoneVerificationCode}
+                    value={emailVerificationCode}
                   />
                   <TouchableOpacity
                     disabled={
-                      verifyPhoneCode.isPending ||
-                      phoneVerificationCode.length !== 6
+                      verifyEmailCode.isPending ||
+                      emailVerificationCode.length !== 6
                     }
-                    onPress={() => void activateVerifiedAccount()}
+                    onPress={() => void activateEmailVerifiedAccount()}
                     style={[
                       styles.button,
-                      (verifyPhoneCode.isPending ||
-                        phoneVerificationCode.length !== 6) &&
+                      (verifyEmailCode.isPending ||
+                        emailVerificationCode.length !== 6) &&
                         styles.loginSubmitDisabled,
                     ]}
                   >
                     <Text style={styles.buttonText}>
-                      {verifyPhoneCode.isPending
+                      {verifyEmailCode.isPending
                         ? "Doğrulanıyor…"
-                        : "Doğrula ve Hesabı Aç"}
+                        : "Doğrula ve Giriş Yap"}
                     </Text>
                   </TouchableOpacity>
                   <TouchableOpacity
                     onPress={() => {
-                      setPhoneVerificationChallenge(null);
-                      setPhoneVerificationCode("");
+                      setEmailVerificationChallenge(null);
+                      setEmailVerificationCode("");
                     }}
                     style={styles.verificationBackButton}
                   >
@@ -2556,6 +2577,18 @@ export default function HomeScreen() {
                     placeholderTextColor="#8C9187"
                     style={styles.input}
                     value={loginForm.name}
+                  />
+                  <TextInput
+                    autoCapitalize="none"
+                    autoComplete="email"
+                    keyboardType="email-address"
+                    onChangeText={(email) =>
+                      setLoginForm((current) => ({ ...current, email }))
+                    }
+                    placeholder="E-posta adresi"
+                    placeholderTextColor="#8C9187"
+                    style={styles.input}
+                    value={loginForm.email}
                   />
                   <TextInput
                     autoComplete="tel"
@@ -2601,18 +2634,18 @@ export default function HomeScreen() {
                     </TouchableOpacity>
                   ))}
                   <TouchableOpacity
-                    disabled={requestPhoneVerification.isPending}
-                    onPress={() => void requestPhoneCode()}
+                    disabled={requestEmailVerification.isPending}
+                    onPress={() => void requestEmailCode()}
                     style={[
                       styles.button,
-                      requestPhoneVerification.isPending &&
+                      requestEmailVerification.isPending &&
                         styles.loginSubmitDisabled,
                     ]}
                   >
                     <Text style={styles.buttonText}>
-                      {requestPhoneVerification.isPending
-                        ? "Kod hazırlanıyor…"
-                        : "WhatsApp ile Numaramı Doğrula"}
+                      {requestEmailVerification.isPending
+                        ? "E-posta gönderiliyor…"
+                        : "E-postama Doğrulama Kodu Gönder"}
                     </Text>
                   </TouchableOpacity>
                 </>
@@ -3146,6 +3179,28 @@ const styles = StyleSheet.create({
     color: C.ink,
     fontSize: 12,
   },
+  inputWithSuffix: {
+    flexDirection: "row",
+    alignItems: "center",
+    marginTop: 8,
+    paddingHorizontal: 12,
+    borderWidth: 1,
+    borderColor: C.line,
+    borderRadius: 11,
+    backgroundColor: "#FAF9F5",
+  },
+  suffixInput: {
+    flex: 1,
+    paddingVertical: 11,
+    color: C.ink,
+    fontSize: 12,
+  },
+  inputSuffix: {
+    marginLeft: 8,
+    color: C.muted,
+    fontSize: 12,
+    fontWeight: "700",
+  },
   locationButton: {
     padding: 12,
     marginTop: 8,
@@ -3377,7 +3432,7 @@ const styles = StyleSheet.create({
     marginTop: 8,
     marginBottom: 8,
   },
-  phoneVerificationHint: {
+  emailVerificationHint: {
     color: C.muted,
     fontSize: 11,
     lineHeight: 16,

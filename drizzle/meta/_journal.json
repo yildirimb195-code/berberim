@@ -50,6 +50,27 @@
       "when": 1796910728149,
       "tag": "0006_remarkable_young_avengers",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "5",
+      "when": 1796920101308,
+      "tag": "0007_phone_verifications",
+      "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "5",
+      "when": 1796923426440,
+      "tag": "0008_barber_phone",
+      "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "5",
+      "when": 1796927857310,
+      "tag": "0009_narrow_bucky",
+      "breakpoints": true
     }
   ]
 }

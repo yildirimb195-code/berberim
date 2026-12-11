@@ -1,11 +1,12 @@
-import { randomInt } from "node:crypto";
-import { and, desc, eq, gte, lt } from "drizzle-orm";
+import { createHmac, randomInt, timingSafeEqual } from "node:crypto";
+import { and, desc, eq, gte, lt, lte, sql } from "drizzle-orm";
 import { TRPCError } from "@trpc/server";
 import { z } from "zod";
 import {
   appointments,
   barbers,
   barberBlockedSlots,
+  emailVerifications,
   messages,
   notifications,
   pushTokens,
@@ -20,30 +21,16 @@ import { systemRouter } from "./_core/systemRouter";
 import { signSessionToken } from "./_core/session";
 import { protectedProcedure, publicProcedure, router } from "./_core/trpc";
 import { ONE_YEAR_MS } from "../shared/const";
+import { ENV } from "./_core/env";
 
 const PUSH_API_URL = ["https://exp.host", "--/api/v2/push/send"].join("/");
 const PHOTON_GEOCODE_URL = "https://photon.komoot.io/api/";
 const OPEN_METEO_GEOCODE_URL = "https://geocoding-api.open-meteo.com/v1/search";
-const PHONE_CODE_TTL_MS = 10 * 60 * 1000;
-const PHONE_CODE_RESEND_DELAY_MS = 30 * 1000;
-const PHONE_CODE_MAX_ATTEMPTS = 5;
-
-type RegistrationRole = "user" | "barber" | "staff";
-type PhoneVerificationChallenge = {
-  name: string;
-  phone: string;
-  originalPhone: string;
-  role: RegistrationRole;
-  userId: number | null;
-  code: string;
-  createdAt: number;
-  expiresAt: number;
-  attempts: number;
-};
-const phoneVerificationChallenges = new Map<
-  string,
-  PhoneVerificationChallenge
->();
+const EMAIL_CODE_TTL_MS = 10 * 60 * 1000;
+const EMAIL_CODE_RESEND_DELAY_MS = 30 * 1000;
+const EMAIL_CODE_MAX_ATTEMPTS = 5;
+const RESEND_EMAILS_URL =
+  "https://" + ["api", "resend", "com"].join(".") + "/emails";
 
 async function database() {
   const db = await getDb();
@@ -53,6 +40,92 @@ async function database() {
       message: "Veritabanı şu anda kullanılamıyor.",
     });
   return db;
+}
+
+async function ensureEmailVerificationsTable(
+  db: NonNullable<Awaited<ReturnType<typeof getDb>>>,
+) {
+  await db.execute(sql`
+    CREATE TABLE IF NOT EXISTS \`email_verifications\` (
+      \`email\` varchar(320) NOT NULL,
+      \`name\` varchar(160) NOT NULL,
+      \`phone\` varchar(32) NOT NULL,
+      \`role\` enum('user', 'barber', 'staff') NOT NULL,
+      \`codeHash\` varchar(64) NOT NULL,
+      \`createdAt\` bigint unsigned NOT NULL,
+      \`expiresAt\` bigint unsigned NOT NULL,
+      \`attempts\` int unsigned NOT NULL DEFAULT 0,
+      PRIMARY KEY (\`email\`)
+    )
+  `);
+}
+
+function hashEmailVerificationCode(code: string) {
+  if (!ENV.cookieSecret) {
+    throw new TRPCError({
+      code: "INTERNAL_SERVER_ERROR",
+      message: "E-posta doğrulama servisi yapılandırılmamış.",
+    });
+  }
+  return createHmac("sha256", ENV.cookieSecret).update(code).digest("hex");
+}
+
+function isEmailVerificationCodeValid(code: string, codeHash: string) {
+  if (!/^[\da-f]{64}$/i.test(codeHash)) return false;
+  return timingSafeEqual(
+    Buffer.from(hashEmailVerificationCode(code), "hex"),
+    Buffer.from(codeHash, "hex"),
+  );
+}
+
+async function sendEmailVerificationCode(email: string, code: string) {
+  const apiKey = process.env.RESEND_API_KEY;
+  if (!apiKey) {
+    logEmailVerificationCode(email, code);
+    return "test" as const;
+  }
+
+  let response: Response;
+  try {
+    response = await fetch(RESEND_EMAILS_URL, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        from: "Kuaförüm <onboarding@resend.dev>",
+        to: [email],
+        subject: `Kuaförüm Doğrulama Kodunuz: ${code}`,
+        text: `Kuaförüm e-posta doğrulama kodunuz: ${code}. Bu kod 10 dakika geçerlidir.`,
+        html: `<p>Kuaförüm e-posta doğrulama kodunuz:</p><p style="font-size:24px;font-weight:bold;letter-spacing:4px">${code}</p><p>Bu kod 10 dakika geçerlidir.</p>`,
+      }),
+    });
+  } catch (error) {
+    console.error("[Email verification] Resend request failed", error);
+    return "failed" as const;
+  }
+
+  if (!response.ok) {
+    const responseBody = await response.text();
+    if (
+      response.status === 403 &&
+      /only send testing emails|test mode/i.test(responseBody)
+    ) {
+      logEmailVerificationCode(email, code);
+      return "test" as const;
+    }
+    console.error(
+      "[Email verification] Resend rejected the email",
+      response.status,
+    );
+    return "failed" as const;
+  }
+  return "sent" as const;
+}
+
+function logEmailVerificationCode(email: string, code: string) {
+  console.log(`[Email verification] Development OTP for ${email}: ${code}`);
 }
 
 function normalizePhoneNumber(value: string) {
@@ -71,19 +144,22 @@ function normalizePhoneNumber(value: string) {
   return `+${digits}`;
 }
 
-async function requireVerifiedPhone(
+async function requireVerifiedAccount(
   db: NonNullable<Awaited<ReturnType<typeof getDb>>>,
   userId: number,
 ) {
   const [user] = await db
-    .select({ phoneVerified: users.phoneVerified })
+    .select({
+      phoneVerified: users.phoneVerified,
+      emailVerified: users.emailVerified,
+    })
     .from(users)
     .where(eq(users.id, userId))
     .limit(1);
-  if (!user?.phoneVerified) {
+  if (!user?.phoneVerified && !user?.emailVerified) {
     throw new TRPCError({
       code: "FORBIDDEN",
-      message: "Bu işlemi yapmak için önce telefon numaranızı doğrulayın.",
+      message: "Bu işlemi yapmak için önce e-posta adresinizi doğrulayın.",
     });
   }
 }
@@ -307,26 +383,32 @@ export const appRouter = router({
   system: systemRouter,
   auth: router({
     me: publicProcedure.query(({ ctx }) => ctx.user),
-    requestPhoneVerification: publicProcedure
+    requestEmailVerification: publicProcedure
       .input(
         z.object({
           name: z.string().trim().min(2).max(160),
+          email: z.string().trim().email().max(320),
           phone: z.string().trim().min(10).max(32),
           role: z.enum(["user", "barber", "staff"]),
         }),
       )
-      .mutation(({ ctx, input }) => {
+      .mutation(async ({ input }) => {
+        const db = await database();
+        await ensureEmailVerificationsTable(db);
+        const email = input.email.toLowerCase();
         const phone = normalizePhoneNumber(input.phone);
         const now = Date.now();
-        for (const [challengePhone, challenge] of phoneVerificationChallenges) {
-          if (challenge.expiresAt <= now) {
-            phoneVerificationChallenges.delete(challengePhone);
-          }
-        }
-        const existingChallenge = phoneVerificationChallenges.get(phone);
+        await db
+          .delete(emailVerifications)
+          .where(lte(emailVerifications.expiresAt, now));
+        const [existingChallenge] = await db
+          .select({ createdAt: emailVerifications.createdAt })
+          .from(emailVerifications)
+          .where(eq(emailVerifications.email, email))
+          .limit(1);
         if (
           existingChallenge &&
-          now - existingChallenge.createdAt < PHONE_CODE_RESEND_DELAY_MS
+          now - existingChallenge.createdAt < EMAIL_CODE_RESEND_DELAY_MS
         ) {
           throw new TRPCError({
             code: "TOO_MANY_REQUESTS",
@@ -334,215 +416,188 @@ export const appRouter = router({
           });
         }
         const code = String(randomInt(0, 1_000_000)).padStart(6, "0");
-        const expiresAt = now + PHONE_CODE_TTL_MS;
-        phoneVerificationChallenges.set(phone, {
-          name: input.name,
-          phone,
-          originalPhone: input.phone,
-          role: input.role,
-          userId: ctx.user?.id ?? null,
-          code,
-          createdAt: now,
-          expiresAt,
-          attempts: 0,
-        });
-        return { phone, code, expiresAt: new Date(expiresAt) };
+        const codeHash = hashEmailVerificationCode(code);
+        const expiresAt = now + EMAIL_CODE_TTL_MS;
+        await db
+          .insert(emailVerifications)
+          .values({
+            email,
+            name: input.name,
+            phone,
+            role: input.role,
+            codeHash,
+            createdAt: now,
+            expiresAt,
+            attempts: 0,
+          })
+          .onDuplicateKeyUpdate({
+            set: {
+              email,
+              name: input.name,
+              phone,
+              role: input.role,
+              codeHash,
+              createdAt: now,
+              expiresAt,
+              attempts: 0,
+            },
+          });
+        const delivery = await sendEmailVerificationCode(email, code);
+        if (delivery === "failed") {
+          await db
+            .delete(emailVerifications)
+            .where(
+              and(
+                eq(emailVerifications.email, email),
+                eq(emailVerifications.codeHash, codeHash),
+              ),
+            );
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message:
+              "Doğrulama e-postası gönderilemedi. Lütfen daha sonra tekrar deneyin.",
+          });
+        }
+        return {
+          email,
+          expiresAt: new Date(expiresAt),
+          deliveryMode: delivery,
+        };
       }),
-    verifyPhoneCode: publicProcedure
+    verifyEmailCode: publicProcedure
       .input(
         z.object({
-          phone: z.string().trim().min(10).max(32),
+          email: z.string().trim().email().max(320),
           code: z.string().regex(/^\d{6}$/),
         }),
       )
       .mutation(async ({ input }) => {
-        const phone = normalizePhoneNumber(input.phone);
-        const challenge = phoneVerificationChallenges.get(phone);
-        if (!challenge || challenge.expiresAt <= Date.now()) {
-          phoneVerificationChallenges.delete(phone);
-          throw new TRPCError({
-            code: "NOT_FOUND",
-            message: "Doğrulama kodu bulunamadı veya süresi doldu.",
-          });
-        }
-        challenge.attempts += 1;
-        if (challenge.code !== input.code) {
-          if (challenge.attempts >= PHONE_CODE_MAX_ATTEMPTS) {
-            phoneVerificationChallenges.delete(phone);
+        const db = await database();
+        await ensureEmailVerificationsTable(db);
+        const email = input.email.toLowerCase();
+        await db
+          .delete(emailVerifications)
+          .where(lte(emailVerifications.expiresAt, Date.now()));
+        const outcome = await db.transaction(async (tx) => {
+          const [challenge] = await tx
+            .select()
+            .from(emailVerifications)
+            .where(eq(emailVerifications.email, email))
+            .limit(1)
+            .for("update");
+          const now = Date.now();
+          if (!challenge || challenge.expiresAt <= now) {
+            if (challenge) {
+              await tx
+                .delete(emailVerifications)
+                .where(eq(emailVerifications.email, email));
+            }
+            return { kind: "expired" as const };
+          }
+          if (!isEmailVerificationCodeValid(input.code, challenge.codeHash)) {
+            const attempts = challenge.attempts + 1;
+            if (attempts >= EMAIL_CODE_MAX_ATTEMPTS) {
+              await tx
+                .delete(emailVerifications)
+                .where(eq(emailVerifications.email, email));
+              return { kind: "tooManyAttempts" as const };
+            }
+            await tx
+              .update(emailVerifications)
+              .set({ attempts })
+              .where(eq(emailVerifications.email, email));
+            return { kind: "invalid" as const };
+          }
+
+          const [existingUser] = await tx
+            .select()
+            .from(users)
+            .where(eq(users.email, email))
+            .limit(1);
+          const openId = `local_${email}`;
+          let user = existingUser;
+          if (!user) {
+            [user] = await tx
+              .select()
+              .from(users)
+              .where(eq(users.openId, openId))
+              .limit(1);
+          }
+          if (user) {
+            await tx
+              .update(users)
+              .set({
+                name: challenge.name,
+                email,
+                phone: challenge.phone,
+                phoneVerified: user.phoneVerified,
+                emailVerified: true,
+                loginMethod: "email",
+                lastSignedIn: new Date(),
+              })
+              .where(eq(users.id, user.id));
+            [user] = await tx
+              .select()
+              .from(users)
+              .where(eq(users.id, user.id))
+              .limit(1);
+          } else {
+            await tx.insert(users).values({
+              openId,
+              name: challenge.name,
+              email,
+              phone: challenge.phone,
+              phoneVerified: false,
+              emailVerified: true,
+              loginMethod: "email",
+              role: challenge.role,
+              lastSignedIn: new Date(),
+            });
+            [user] = await tx
+              .select()
+              .from(users)
+              .where(eq(users.openId, openId))
+              .limit(1);
+          }
+          if (!user) {
             throw new TRPCError({
-              code: "TOO_MANY_REQUESTS",
-              message: "Çok fazla hatalı kod girildi. Yeni kod isteyin.",
+              code: "INTERNAL_SERVER_ERROR",
+              message: "Kullanıcı oturumu oluşturulamadı.",
             });
           }
+          const sessionToken = await signSessionToken(
+            {
+              openId: user.openId,
+              appId: "berberim",
+              name: user.name ?? challenge.name,
+            },
+            { expiresInMs: ONE_YEAR_MS },
+          );
+          await tx
+            .delete(emailVerifications)
+            .where(eq(emailVerifications.email, email));
+          return { kind: "verified" as const, token: sessionToken, user };
+        });
+
+        if (outcome.kind === "expired") {
+          throw new TRPCError({
+            code: "NOT_FOUND",
+            message: "E-posta doğrulama kodu bulunamadı veya süresi doldu.",
+          });
+        }
+        if (outcome.kind === "tooManyAttempts") {
+          throw new TRPCError({
+            code: "TOO_MANY_REQUESTS",
+            message: "Çok fazla hatalı kod girildi. Yeni e-posta kodu isteyin.",
+          });
+        }
+        if (outcome.kind === "invalid") {
           throw new TRPCError({
             code: "BAD_REQUEST",
-            message: "Doğrulama kodu hatalı.",
+            message: "E-posta doğrulama kodu hatalı.",
           });
         }
-        phoneVerificationChallenges.delete(phone);
-        const db = await database();
-        let user: typeof users.$inferSelect | undefined;
-        if (challenge.userId !== null) {
-          [user] = await db
-            .select()
-            .from(users)
-            .where(eq(users.id, challenge.userId))
-            .limit(1);
-        }
-        const [userByPhone] = await db
-          .select()
-          .from(users)
-          .where(eq(users.phone, phone))
-          .limit(1);
-        if (user && userByPhone && user.id !== userByPhone.id) {
-          throw new TRPCError({
-            code: "CONFLICT",
-            message: "Bu telefon numarası başka bir hesaba bağlı.",
-          });
-        }
-        const openId = `local_phone_${phone.slice(1)}`;
-        user ??= userByPhone;
-        if (!user && challenge.originalPhone !== phone) {
-          [user] = await db
-            .select()
-            .from(users)
-            .where(eq(users.phone, challenge.originalPhone))
-            .limit(1);
-        }
-        if (!user) {
-          [user] = await db
-            .select()
-            .from(users)
-            .where(eq(users.openId, openId))
-            .limit(1);
-        }
-        if (user) {
-          await db
-            .update(users)
-            .set({
-              name: challenge.name,
-              phone,
-              phoneVerified: true,
-              role: user.role === "admin" ? "admin" : challenge.role,
-              lastSignedIn: new Date(),
-            })
-            .where(eq(users.id, user.id));
-          [user] = await db
-            .select()
-            .from(users)
-            .where(eq(users.id, user.id))
-            .limit(1);
-        } else {
-          await db.insert(users).values({
-            openId,
-            name: challenge.name,
-            email: null,
-            phone,
-            phoneVerified: true,
-            loginMethod: "whatsapp",
-            role: challenge.role,
-            lastSignedIn: new Date(),
-          });
-          [user] = await db
-            .select()
-            .from(users)
-            .where(eq(users.openId, openId))
-            .limit(1);
-        }
-        if (!user) {
-          throw new TRPCError({
-            code: "INTERNAL_SERVER_ERROR",
-            message: "Kullanıcı oturumu oluşturulamadı.",
-          });
-        }
-        const sessionToken = await signSessionToken(
-          {
-            openId: user.openId,
-            appId: "berberim",
-            name: user.name ?? challenge.name,
-          },
-          { expiresInMs: ONE_YEAR_MS },
-        );
-        return { token: sessionToken, user };
-      }),
-    quickLogin: publicProcedure
-      .input(
-        z.object({
-          name: z.string().trim().min(1).max(160),
-          email: z.string().trim().email().max(320),
-          phone: z.string().trim().min(10).max(32),
-          role: z.enum(["user", "barber", "staff"]),
-        }),
-      )
-      .mutation(async ({ ctx, input }) => {
-        if (process.env.NODE_ENV === "production") {
-          throw new TRPCError({
-            code: "FORBIDDEN",
-            message:
-              "Doğrulamasız hızlı giriş yalnızca prototip ortamında kullanılabilir.",
-          });
-        }
-
-        const db = await database();
-        const email = input.email.toLowerCase();
-        const [existingUser] = await db
-          .select()
-          .from(users)
-          .where(eq(users.email, email))
-          .limit(1);
-
-        let user: typeof existingUser;
-        if (existingUser) {
-          await db
-            .update(users)
-            .set({
-              name: input.name,
-              phone: input.phone,
-              phoneVerified: false,
-              role: existingUser.role === "admin" ? "admin" : input.role,
-              lastSignedIn: new Date(),
-            })
-            .where(eq(users.id, existingUser.id));
-          [user] = await db
-            .select()
-            .from(users)
-            .where(eq(users.id, existingUser.id))
-            .limit(1);
-        } else {
-          const openId = `local_${email}`;
-          await db.insert(users).values({
-            openId,
-            name: input.name,
-            email,
-            phone: input.phone,
-            phoneVerified: false,
-            loginMethod: "email",
-            role: input.role,
-            lastSignedIn: new Date(),
-          });
-          [user] = await db
-            .select()
-            .from(users)
-            .where(eq(users.openId, openId))
-            .limit(1);
-        }
-
-        if (!user) {
-          throw new TRPCError({
-            code: "INTERNAL_SERVER_ERROR",
-            message: "Kullanıcı oturumu oluşturulamadı.",
-          });
-        }
-
-        const sessionToken = await signSessionToken(
-          {
-            openId: user.openId,
-            appId: "berberim",
-            name: user.name ?? input.name,
-          },
-          { expiresInMs: ONE_YEAR_MS },
-        );
-        return { token: sessionToken, user };
+        return { token: outcome.token, user: outcome.user };
       }),
     logout: publicProcedure.mutation(({ ctx }) => {
       const cookieOptions = getSessionCookieOptions(ctx.req);
@@ -581,7 +636,7 @@ export const appRouter = router({
     }),
     shopDetails: publicProcedure
       .input(z.object({ shopId: z.number().int().positive() }))
-      .query(async ({ input }) => {
+      .query(async ({ ctx, input }) => {
         const db = await database();
         const [shop] = await db
           .select()
@@ -607,11 +662,20 @@ export const appRouter = router({
             shopId: barbers.shopId,
             name: barbers.name,
             title: barbers.title,
+            phone: barbers.phone,
             active: barbers.active,
           })
           .from(barbers)
           .where(and(eq(barbers.shopId, shop.id), eq(barbers.active, true)));
-        return { shop, services: catalog, hours, barbers: shopBarbers };
+        return {
+          shop,
+          services: catalog,
+          hours,
+          barbers: shopBarbers.map((barber) => ({
+            ...barber,
+            phone: ctx.user?.id === shop.ownerId ? barber.phone : null,
+          })),
+        };
       }),
     myShops: protectedProcedure.query(async ({ ctx }) => {
       const db = await database();
@@ -640,7 +704,7 @@ export const appRouter = router({
       )
       .mutation(async ({ ctx, input }) => {
         const db = await database();
-        await requireVerifiedPhone(db, ctx.user.id);
+        await requireVerifiedAccount(db, ctx.user.id);
         const point = await resolveShopCoordinates(
           input.address,
           input.latitude,
@@ -766,50 +830,47 @@ export const appRouter = router({
           barberId: z.number().int().positive().optional(),
           name: z.string().trim().min(2).max(160),
           title: z.string().trim().max(120).optional(),
-          staffPhone: z.string().trim().min(10).max(32).optional(),
+          phone: z.string().trim().min(10).max(32).optional(),
         }),
       )
       .mutation(async ({ ctx, input }) => {
         const db = await database();
         await ownedShop(db, input.shopId, ctx.user.id);
-        const { barberId, staffPhone, ...values } = input;
+        const { barberId, phone: enteredPhone } = input;
+        const phone = enteredPhone ? normalizePhoneNumber(enteredPhone) : null;
         let linkedUserId: number | undefined;
-        if (staffPhone) {
-          const phone = normalizePhoneNumber(staffPhone);
+        if (phone) {
           const [staffUser] = await db
             .select({
               id: users.id,
               role: users.role,
               phoneVerified: users.phoneVerified,
+              emailVerified: users.emailVerified,
             })
             .from(users)
             .where(eq(users.phone, phone))
             .limit(1);
           if (
-            !staffUser ||
-            staffUser.role !== "staff" ||
-            !staffUser.phoneVerified
-          )
-            throw new TRPCError({
-              code: "BAD_REQUEST",
-              message:
-                "Bu telefon numarasıyla doğrulanmış bir Usta hesabı bulunamadı.",
-            });
-          const [existingLink] = await db
-            .select({ id: barbers.id })
-            .from(barbers)
-            .where(eq(barbers.userId, staffUser.id))
-            .limit(1);
-          if (existingLink && existingLink.id !== barberId)
-            throw new TRPCError({
-              code: "CONFLICT",
-              message: "Bu Usta hesabı başka bir salonla eşleştirilmiş.",
-            });
-          linkedUserId = staffUser.id;
+            staffUser?.role === "staff" &&
+            (staffUser.emailVerified || staffUser.phoneVerified)
+          ) {
+            const [existingLink] = await db
+              .select({ id: barbers.id })
+              .from(barbers)
+              .where(eq(barbers.userId, staffUser.id))
+              .limit(1);
+            if (!existingLink || existingLink.id === barberId) {
+              linkedUserId = staffUser.id;
+            }
+          }
         }
         const row = {
-          ...values,
-          title: values.title?.trim() || null,
+          shopId: input.shopId,
+          name: input.name,
+          phone,
+          ...(input.title !== undefined
+            ? { title: input.title.trim() || null }
+            : {}),
           ...(linkedUserId !== undefined ? { userId: linkedUserId } : {}),
         };
         if (barberId) {
@@ -1116,12 +1177,12 @@ export const appRouter = router({
                 ),
               )
           : [];
-        const slots: Array<{
+        const slots: {
           time: string;
           available: boolean;
           blocked: boolean;
           reason: string | null;
-        }> = [];
+        }[] = [];
         for (
           let minute = open;
           minute + input.durationMinutes <= close;
@@ -1169,7 +1230,7 @@ export const appRouter = router({
       )
       .mutation(async ({ ctx, input }) => {
         const db = await database();
-        await requireVerifiedPhone(db, ctx.user.id);
+        await requireVerifiedAccount(db, ctx.user.id);
         const shop = await db
           .select()
           .from(shops)
@@ -1356,21 +1417,35 @@ export const appRouter = router({
           )
           .orderBy(desc(appointments.id))
           .limit(1);
+        if (!newBooking) {
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Randevu talebi kaydedilemedi.",
+          });
+        }
+        const [shopOwner] = await db
+          .select({ phone: users.phone })
+          .from(users)
+          .where(eq(users.id, shop.ownerId))
+          .limit(1);
         await notifyUser(
           shop.ownerId,
           "Yeni randevu talebi",
-          `${name} için yeni randevu talebiniz var.`,
+          `${barber?.name ? `Usta: ${barber.name}. ` : ""}${name} için yeni bir randevu talebi var.`,
           newBooking?.id,
         );
         if (barber?.userId && barber.userId !== shop.ownerId) {
           await notifyUser(
             barber.userId,
             "Yeni randevu talebi",
-            `${name} için yeni randevu talebiniz var.`,
+            `${name} için yeni bir randevu talebi var.`,
             newBooking?.id,
           );
         }
-        return newBooking;
+        return {
+          ...newBooking,
+          whatsappPhone: barber?.phone || shopOwner?.phone || shop.phone,
+        };
       }),
     appointmentsForMe: protectedProcedure.query(async ({ ctx }) => {
       const db = await database();
@@ -1379,16 +1454,21 @@ export const appRouter = router({
           appointment: appointments,
           shopName: shops.name,
           shopPhone: shops.phone,
+          barberPhone: barbers.phone,
         })
         .from(appointments)
         .innerJoin(shops, eq(appointments.shopId, shops.id))
+        .leftJoin(barbers, eq(appointments.barberId, barbers.id))
         .where(eq(appointments.customerId, ctx.user.id))
         .orderBy(appointments.startsAt);
-      return bookings.map(({ appointment, shopName, shopPhone }) => ({
-        ...appointment,
-        shopName,
-        shopPhone,
-      }));
+      return bookings.map(
+        ({ appointment, shopName, shopPhone, barberPhone }) => ({
+          ...appointment,
+          shopName,
+          shopPhone,
+          whatsappPhone: barberPhone || shopPhone,
+        }),
+      );
     }),
     cancelAppointment: protectedProcedure
       .input(z.object({ appointmentId: z.number().int().positive() }))
@@ -1538,15 +1618,119 @@ export const appRouter = router({
             code: "CONFLICT",
             message: "Bu randevu daha önce yanıtlanmış.",
           });
-        await db
-          .update(appointments)
-          .set({ status: input.decision })
-          .where(eq(appointments.id, booking.id));
+        const bookingBarberId = booking.barberId;
+        if (input.decision === "accepted" && bookingBarberId !== null) {
+          await db.transaction(async (tx) => {
+            const [lockedBarber] = await tx
+              .select({ id: barbers.id })
+              .from(barbers)
+              .where(
+                and(eq(barbers.id, bookingBarberId), eq(barbers.active, true)),
+              )
+              .limit(1)
+              .for("update");
+            if (!lockedBarber) {
+              throw new TRPCError({
+                code: "NOT_FOUND",
+                message: "Randevunun ustası artık aktif değil.",
+              });
+            }
+            const [currentBooking] = await tx
+              .select()
+              .from(appointments)
+              .where(eq(appointments.id, booking.id))
+              .limit(1)
+              .for("update");
+            if (!currentBooking || currentBooking.status !== "requested") {
+              throw new TRPCError({
+                code: "CONFLICT",
+                message: "Bu randevu daha önce yanıtlanmış.",
+              });
+            }
+            const local = localClock(
+              currentBooking.startsAt,
+              "Europe/Istanbul",
+            );
+            const dayStart = new Date(`${local.localDate}T00:00:00+03:00`);
+            const dayEnd = new Date(dayStart.getTime() + 86400000);
+            const sameDay = await tx
+              .select()
+              .from(appointments)
+              .where(
+                and(
+                  eq(appointments.shopId, currentBooking.shopId),
+                  gte(appointments.startsAt, dayStart),
+                  lt(appointments.startsAt, dayEnd),
+                ),
+              )
+              .for("update");
+            const startMs = currentBooking.startsAt.getTime();
+            const endMs = startMs + currentBooking.durationMinutes * 60_000;
+            const overlappingBooking = sameDay.some(
+              (other) =>
+                other.id !== currentBooking.id &&
+                other.barberId === bookingBarberId &&
+                ["requested", "accepted"].includes(other.status) &&
+                other.startsAt.getTime() < endMs &&
+                other.startsAt.getTime() + other.durationMinutes * 60_000 >
+                  startMs,
+            );
+            if (overlappingBooking) {
+              throw new TRPCError({
+                code: "CONFLICT",
+                message:
+                  "Bu ustanın seçilen saat aralığında başka bir randevusu var.",
+              });
+            }
+            const [hours] = await tx
+              .select({ slotMinutes: shopHours.slotMinutes })
+              .from(shopHours)
+              .where(
+                and(
+                  eq(shopHours.shopId, currentBooking.shopId),
+                  eq(shopHours.weekday, local.weekday),
+                ),
+              )
+              .limit(1);
+            const blockedSlots = await tx
+              .select()
+              .from(barberBlockedSlots)
+              .where(
+                and(
+                  eq(barberBlockedSlots.barberId, bookingBarberId),
+                  eq(barberBlockedSlots.date, local.localDate),
+                ),
+              );
+            const overlappingBlockedSlot = blockedSlots.some((slot) => {
+              const blockedStart = new Date(
+                `${local.localDate}T${slot.time}:00+03:00`,
+              ).getTime();
+              const blockedDuration = 60_000 * (hours?.slotMinutes ?? 30);
+              return (
+                blockedStart < endMs && blockedStart + blockedDuration > startMs
+              );
+            });
+            if (overlappingBlockedSlot) {
+              throw new TRPCError({
+                code: "CONFLICT",
+                message: "Bu saat usta tarafından kapalı olarak işaretlendi.",
+              });
+            }
+            await tx
+              .update(appointments)
+              .set({ status: "accepted" })
+              .where(eq(appointments.id, currentBooking.id));
+          });
+        } else {
+          await db
+            .update(appointments)
+            .set({ status: input.decision })
+            .where(eq(appointments.id, booking.id));
+        }
         const response =
-          input.message?.trim() ||
-          (input.decision === "accepted"
-            ? "Randevunuz onaylandı."
-            : "Bu saat için uygun değiliz. Mesaj kutusundan alternatif saatler önerebilirsiniz.");
+          input.decision === "accepted"
+            ? input.message?.trim() || "Randevunuz onaylandı."
+            : `Kuaförünüz uygun değil.${input.message?.trim() ? ` ${input.message.trim()}` : ""}`;
         await db.insert(messages).values({
           appointmentId: booking.id,
           senderId: ctx.user.id,
@@ -1556,7 +1740,7 @@ export const appRouter = router({
           booking.customerId,
           input.decision === "accepted"
             ? "Randevu onaylandı"
-            : "Randevu talebine yanıt",
+            : "Randevu talebi reddedildi",
           `${shop.name}: ${response}`,
           booking.id,
         );

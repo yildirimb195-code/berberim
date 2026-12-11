@@ -135,12 +135,12 @@ const config: ExpoConfig & { logoUrl: string } = {
     [
       "expo-splash-screen",
       {
-        image: "./assets/images/kuafor-icon.png",
+        image: "./assets/images/splash-kuaforum.png",
         imageWidth: 200,
         resizeMode: "contain",
-        backgroundColor: "#ffffff",
+        backgroundColor: "#F5F2EA",
         dark: {
-          backgroundColor: "#000000",
+          backgroundColor: "#F5F2EA",
         },
       },
     ],

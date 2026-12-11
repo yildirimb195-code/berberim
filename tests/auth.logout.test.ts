@@ -23,6 +23,7 @@ function createAuthContext(): {
     name: "Sample User",
     phone: null,
     phoneVerified: false,
+    emailVerified: false,
     loginMethod: "manus",
     role: "user",
     createdAt: new Date(),

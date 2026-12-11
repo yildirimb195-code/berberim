@@ -5,7 +5,7 @@ import { StatusBar } from "expo-status-bar";
 import { useCallback, useEffect, useState } from "react";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
 import "react-native-reanimated";
-import { Platform } from "react-native";
+import { Image, Platform, StyleSheet, View } from "react-native";
 import "@/lib/_core/nativewind-pressable";
 import { ThemeProvider } from "@/lib/theme-provider";
 import {
@@ -42,10 +42,16 @@ export const unstable_settings = {
 
 export default function RootLayout() {
   const [safeAreaMetrics, setSafeAreaMetrics] = useState<Metrics>();
+  const [showSplashOverlay, setShowSplashOverlay] = useState(true);
 
   // Initialize Manus runtime for cookie injection from parent container
   useEffect(() => {
     initManusRuntime();
+  }, []);
+
+  useEffect(() => {
+    const timeout = setTimeout(() => setShowSplashOverlay(false), 1800);
+    return () => clearTimeout(timeout);
   }, []);
 
   const handleSafeAreaUpdate = useCallback((metrics: Metrics) => {
@@ -86,7 +92,17 @@ export default function RootLayout() {
             <Stack.Screen name="(tabs)" />
             <Stack.Screen name="oauth/callback" />
           </Stack>
-          <StatusBar style="auto" />
+          <StatusBar hidden={showSplashOverlay} style="auto" />
+          {showSplashOverlay && (
+            <View style={styles.splashOverlay}>
+              <Image
+                source={require("../assets/images/splash-kuaforum.png")}
+                resizeMode="contain"
+                style={styles.splashLogo}
+                accessibilityLabel="Tarak ve makas logosu, KUAFÖRÜM"
+              />
+            </View>
+          )}
         </trpc.Provider>
       </QueryClientProvider>
     </GestureHandlerRootView>
@@ -108,3 +124,19 @@ export default function RootLayout() {
     </ThemeProvider>
   );
 }
+
+const styles = StyleSheet.create({
+  splashOverlay: {
+    ...StyleSheet.absoluteFill,
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: "#F5F2EA",
+    elevation: 10,
+    zIndex: 10,
+  },
+  splashLogo: {
+    width: "82%",
+    maxWidth: 360,
+    height: 440,
+  },
+});
