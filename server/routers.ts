@@ -29,6 +29,7 @@ const OPEN_METEO_GEOCODE_URL = "https://geocoding-api.open-meteo.com/v1/search";
 const EMAIL_CODE_TTL_MS = 10 * 60 * 1000;
 const EMAIL_CODE_RESEND_DELAY_MS = 30 * 1000;
 const EMAIL_CODE_MAX_ATTEMPTS = 5;
+const SLOT_MINUTES = 30;
 const RESEND_EMAILS_URL =
   "https://" + ["api", "resend", "com"].join(".") + "/emails";
 
@@ -194,15 +195,16 @@ async function getManagedBarber(
       .from(barbers)
       .where(and(eq(barbers.userId, userId), eq(barbers.active, true)))
       .limit(1);
-    if (!barber || (barberId !== undefined && barber.id !== barberId))
+    if (barber && (barberId === undefined || barber.id === barberId))
+      return barber;
+    if (barberId === undefined)
       throw new TRPCError({
         code: "FORBIDDEN",
         message:
           "Yalnızca eşleştirildiğiniz ustanın saatlerini yönetebilirsiniz.",
       });
-    return barber;
   }
-  if (role === "barber" && barberId !== undefined) {
+  if (barberId !== undefined) {
     const [barber] = await db
       .select()
       .from(barbers)
@@ -213,8 +215,13 @@ async function getManagedBarber(
         code: "NOT_FOUND",
         message: "Aktif usta bulunamadı.",
       });
-    await ownedShop(db, barber.shopId, userId);
-    return barber;
+    if (role !== "staff" && barber.userId === userId) return barber;
+    const [shop] = await db
+      .select({ ownerId: shops.ownerId })
+      .from(shops)
+      .where(eq(shops.id, barber.shopId))
+      .limit(1);
+    if (shop?.ownerId === userId) return barber;
   }
   throw new TRPCError({
     code: "FORBIDDEN",
@@ -612,14 +619,19 @@ export const appRouter = router({
   marketplace: router({
     listShops: publicProcedure.query(async () => {
       const db = await database();
-      const [shopList, activeBarbers] = await Promise.all([
+      const [shopList, activeBarbers, activeServices] = await Promise.all([
         db.select().from(shops),
         db.select().from(barbers).where(eq(barbers.active, true)),
+        db
+          .select({ shopId: services.shopId, audience: services.audience })
+          .from(services)
+          .where(eq(services.active, true)),
       ]);
       const barbersByShop = new Map<
         number,
         { id: number; name: string; title: string | null }[]
       >();
+      const audiencesByShop = new Map<number, Set<"men" | "women">>();
       for (const barber of activeBarbers) {
         const shopBarbers = barbersByShop.get(barber.shopId) ?? [];
         shopBarbers.push({
@@ -629,9 +641,15 @@ export const appRouter = router({
         });
         barbersByShop.set(barber.shopId, shopBarbers);
       }
+      for (const service of activeServices) {
+        const audiences = audiencesByShop.get(service.shopId) ?? new Set();
+        audiences.add(service.audience);
+        audiencesByShop.set(service.shopId, audiences);
+      }
       return shopList.map((shop) => ({
         ...shop,
         barbers: barbersByShop.get(shop.id) ?? [],
+        audiences: [...(audiencesByShop.get(shop.id) ?? [])],
       }));
     }),
     shopDetails: publicProcedure
@@ -771,7 +789,7 @@ export const appRouter = router({
           name: z.string().trim().min(2).max(160),
           description: z.string().max(2000).optional(),
           priceKurus: z.number().int().min(0).max(100000000),
-          durationMinutes: z.number().int().min(5).max(600),
+          durationMinutes: z.number().int().min(5).max(600).default(30),
           active: z.boolean().default(true),
         }),
       )
@@ -931,7 +949,7 @@ export const appRouter = router({
           weekday: z.number().int().min(0).max(6),
           opensAt: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/),
           closesAt: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/),
-          slotMinutes: z.number().int().min(10).max(180),
+          slotMinutes: z.number().int().min(10).max(180).default(SLOT_MINUTES),
         }),
       )
       .mutation(async ({ ctx, input }) => {
@@ -942,16 +960,36 @@ export const appRouter = router({
             code: "BAD_REQUEST",
             message: "Kapanış saati açılış saatinden sonra olmalı.",
           });
-        await db
-          .delete(shopHours)
-          .where(
-            and(
-              eq(shopHours.shopId, input.shopId),
-              eq(shopHours.weekday, input.weekday),
-            ),
-          );
-        await db.insert(shopHours).values(input);
-        return { success: true };
+        const savedHours = await db.transaction(async (tx) => {
+          await tx
+            .delete(shopHours)
+            .where(
+              and(
+                eq(shopHours.shopId, input.shopId),
+                eq(shopHours.weekday, input.weekday),
+              ),
+            );
+          await tx
+            .insert(shopHours)
+            .values({ ...input, slotMinutes: SLOT_MINUTES });
+          const [hours] = await tx
+            .select()
+            .from(shopHours)
+            .where(
+              and(
+                eq(shopHours.shopId, input.shopId),
+                eq(shopHours.weekday, input.weekday),
+              ),
+            )
+            .limit(1);
+          if (!hours)
+            throw new TRPCError({
+              code: "INTERNAL_SERVER_ERROR",
+              message: "Çalışma saatleri kaydedilemedi.",
+            });
+          return hours;
+        });
+        return { success: true, hours: savedHours };
       }),
     getBarberBlockedSlots: protectedProcedure
       .input(
@@ -1025,8 +1063,8 @@ export const appRouter = router({
         if (
           !hours ||
           slotStart < opensAt ||
-          slotStart + hours.slotMinutes > closesAt ||
-          (slotStart - opensAt) % hours.slotMinutes !== 0
+          slotStart + SLOT_MINUTES > closesAt ||
+          (slotStart - opensAt) % SLOT_MINUTES !== 0
         )
           throw new TRPCError({
             code: "BAD_REQUEST",
@@ -1186,7 +1224,7 @@ export const appRouter = router({
         for (
           let minute = open;
           minute + input.durationMinutes <= close;
-          minute += hours.slotMinutes
+          minute += SLOT_MINUTES
         ) {
           const time = `${String(Math.floor(minute / 60)).padStart(2, "0")}:${String(minute % 60).padStart(2, "0")}`;
           const start = new Date(`${input.date}T${time}:00+03:00`);
@@ -1197,7 +1235,7 @@ export const appRouter = router({
             ).getTime();
             return (
               blockedStart < end &&
-              blockedStart + hours.slotMinutes * 60000 > start.getTime()
+              blockedStart + SLOT_MINUTES * 60000 > start.getTime()
             );
           });
           const busy = existing.some(
@@ -1335,7 +1373,7 @@ export const appRouter = router({
           (local.minutes -
             Number(hours.opensAt.slice(0, 2)) * 60 -
             Number(hours.opensAt.slice(3))) %
-            hours.slotMinutes !==
+            SLOT_MINUTES !==
             0
         ) {
           throw new TRPCError({
@@ -1373,7 +1411,7 @@ export const appRouter = router({
           ).getTime();
           return (
             blockedStart < endMs &&
-            blockedStart + hours.slotMinutes * 60000 > start.getTime()
+            blockedStart + SLOT_MINUTES * 60000 > start.getTime()
           );
         });
         if (blockedCollision)
@@ -1682,16 +1720,6 @@ export const appRouter = router({
                   "Bu ustanın seçilen saat aralığında başka bir randevusu var.",
               });
             }
-            const [hours] = await tx
-              .select({ slotMinutes: shopHours.slotMinutes })
-              .from(shopHours)
-              .where(
-                and(
-                  eq(shopHours.shopId, currentBooking.shopId),
-                  eq(shopHours.weekday, local.weekday),
-                ),
-              )
-              .limit(1);
             const blockedSlots = await tx
               .select()
               .from(barberBlockedSlots)
@@ -1705,7 +1733,7 @@ export const appRouter = router({
               const blockedStart = new Date(
                 `${local.localDate}T${slot.time}:00+03:00`,
               ).getTime();
-              const blockedDuration = 60_000 * (hours?.slotMinutes ?? 30);
+              const blockedDuration = 60_000 * SLOT_MINUTES;
               return (
                 blockedStart < endMs && blockedStart + blockedDuration > startMs
               );

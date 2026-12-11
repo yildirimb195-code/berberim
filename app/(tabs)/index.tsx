@@ -43,6 +43,7 @@ type Shop = {
   phone: string | null;
   ownerId: number;
   barbers?: ShopBarber[];
+  audiences?: ("men" | "women")[];
 };
 type ScheduleHours = {
   opensAt: string;
@@ -85,8 +86,8 @@ function getScheduleTimes(hours?: ScheduleHours) {
   const times: string[] = [];
   for (
     let minute = opensAt;
-    minute + hours.slotMinutes <= closesAt;
-    minute += hours.slotMinutes
+    minute + SLOT_MINUTES <= closesAt;
+    minute += SLOT_MINUTES
   ) {
     times.push(
       `${String(Math.floor(minute / 60)).padStart(2, "0")}:${String(minute % 60).padStart(2, "0")}`,
@@ -115,45 +116,7 @@ const WEEKDAYS = [
   "Cuma",
   "Cumartesi",
 ];
-const SUGGESTIONS = [
-  { audience: "men", category: "hair", name: "Saç kesimi", duration: 30 },
-  {
-    audience: "men",
-    category: "hair",
-    name: "Saç yıkama ve şekillendirme",
-    duration: 30,
-  },
-  { audience: "men", category: "hair", name: "Saç boyama", duration: 90 },
-  { audience: "men", category: "beard", name: "Sakal kesimi", duration: 20 },
-  {
-    audience: "men",
-    category: "beard",
-    name: "Sakal şekillendirme",
-    duration: 30,
-  },
-  { audience: "men", category: "care", name: "Yüz maskesi", duration: 30 },
-  { audience: "men", category: "care", name: "Manikür", duration: 40 },
-  { audience: "men", category: "care", name: "Pedikür", duration: 45 },
-  { audience: "women", category: "hair", name: "Saç kesimi", duration: 45 },
-  { audience: "women", category: "hair", name: "Fön", duration: 30 },
-  { audience: "women", category: "hair", name: "Saç boyama", duration: 120 },
-  { audience: "women", category: "hair", name: "Gelin başı", duration: 180 },
-  { audience: "women", category: "care", name: "Manikür", duration: 45 },
-  { audience: "women", category: "care", name: "Pedikür", duration: 50 },
-  {
-    audience: "women",
-    category: "care",
-    name: "Tırnak tasarımı",
-    duration: 60,
-  },
-  {
-    audience: "women",
-    category: "care",
-    name: "Lazer epilasyon",
-    duration: 30,
-  },
-  { audience: "women", category: "care", name: "Cilt bakımı", duration: 60 },
-] as const;
+const SLOT_MINUTES = 30;
 
 function joinAddressParts(parts: (string | null | undefined)[]) {
   return [
@@ -313,7 +276,10 @@ export default function HomeScreen() {
   const utils = trpc.useUtils();
   const me = trpc.auth.me.useQuery();
   const shopsQuery = trpc.marketplace.listShops.useQuery();
-  const shops = (shopsQuery.data ?? []) as Shop[];
+  const shops = useMemo(
+    () => (shopsQuery.data ?? []) as Shop[],
+    [shopsQuery.data],
+  );
   const myShopsQuery = trpc.marketplace.myShops.useQuery(undefined, {
     enabled: !!me.data,
   });
@@ -379,7 +345,6 @@ export default function HomeScreen() {
     category: "hair" as "hair" | "beard" | "care",
     name: "",
     price: "",
-    duration: "30",
   });
   const [barberForm, setBarberForm] = useState({
     name: "",
@@ -391,13 +356,32 @@ export default function HomeScreen() {
     weekday: "1",
     opensAt: "09:00",
     closesAt: "18:00",
-    slotMinutes: "30",
   });
   const [hourFormContext, setHourFormContext] = useState<{
     shopId: number | null;
     weekday: string;
   } | null>(null);
   const [reply, setReply] = useState("");
+
+  const visibleShops = useMemo(
+    () =>
+      selectedAudience
+        ? shops.filter((shop) => shop.audiences?.includes(selectedAudience))
+        : shops,
+    [selectedAudience, shops],
+  );
+  useEffect(() => {
+    if (
+      page !== "Salonlar" ||
+      selectedShopId === null ||
+      visibleShops.some((shop) => shop.id === selectedShopId)
+    )
+      return;
+    setSelectedShopId(null);
+    setSelectedBarberId(null);
+    setSelectedServiceId(null);
+    setSelectedSlot(null);
+  }, [page, selectedShopId, visibleShops]);
 
   useEffect(() => {
     if (userLocationAutoRequested.current) return;
@@ -429,10 +413,8 @@ export default function HomeScreen() {
   }, []);
 
   const selectedShop = useMemo(
-    () =>
-      (shopsQuery.data ?? []).find((shop) => shop.id === selectedShopId) as
-        Shop | undefined,
-    [shopsQuery.data, selectedShopId],
+    () => visibleShops.find((shop) => shop.id === selectedShopId),
+    [visibleShops, selectedShopId],
   );
   const ownShops = useMemo(() => myShopsQuery.data ?? [], [myShopsQuery.data]);
   const ownShop = useMemo(
@@ -476,7 +458,7 @@ export default function HomeScreen() {
     setPage("Salon yönetimi");
   };
   const detailsShopId =
-    page === "Salon yönetimi" ? managementShopId : selectedShopId;
+    page === "Salon yönetimi" ? managementShopId : (selectedShop?.id ?? null);
   const details = trpc.marketplace.shopDetails.useQuery(
     { shopId: detailsShopId ?? 0 },
     { enabled: detailsShopId !== null },
@@ -495,7 +477,6 @@ export default function HomeScreen() {
           ...hourForm,
           opensAt: savedHourForm?.opensAt ?? "09:00",
           closesAt: savedHourForm?.closesAt ?? "18:00",
-          slotMinutes: String(savedHourForm?.slotMinutes ?? 30),
         };
   const scheduleBarbers = details.data?.barbers ?? [];
   const managedScheduleBarberId =
@@ -550,6 +531,11 @@ export default function HomeScreen() {
         !isCheckingPendingBooking,
     },
   );
+  useEffect(() => {
+    if (!selectedSlot || !availability.data) return;
+    const slot = availability.data.find((item) => item.time === selectedSlot);
+    if (!slot?.available) setSelectedSlot(null);
+  }, [availability.data, selectedSlot]);
   const shopBookings = trpc.marketplace.appointmentsForShop.useQuery(
     { shopId: managementShopId ?? 0 },
     {
@@ -636,16 +622,38 @@ export default function HomeScreen() {
   const saveService = trpc.marketplace.saveService.useMutation({
     onSuccess: async () => {
       setNotice("Hizmet ve fiyat bilgisi kaydedildi.");
-      await utils.marketplace.shopDetails.invalidate();
+      await Promise.all([
+        utils.marketplace.shopDetails.invalidate(),
+        utils.marketplace.listShops.invalidate(),
+      ]);
       setEditingServiceId(null);
       setServiceForm((v) => ({ ...v, name: "", price: "" }));
     },
     onError: (error) => show(error.message, "error"),
   });
   const saveHours = trpc.marketplace.saveHours.useMutation({
-    onSuccess: async () => {
+    onSuccess: async (result, input) => {
       setNotice("Çalışma saatleri kaydedildi.");
-      await utils.marketplace.shopDetails.invalidate();
+      utils.marketplace.shopDetails.setData(
+        { shopId: input.shopId },
+        (current) =>
+          current
+            ? {
+                ...current,
+                hours: [
+                  ...current.hours.filter(
+                    (hours) => hours.weekday !== input.weekday,
+                  ),
+                  result.hours,
+                ],
+              }
+            : current,
+      );
+      await Promise.all([
+        utils.marketplace.shopDetails.invalidate({ shopId: input.shopId }),
+        utils.marketplace.getBarberBlockedSlots.invalidate(),
+        utils.marketplace.availability.invalidate(),
+      ]);
     },
     onError: (error) => show(error.message, "error"),
   });
@@ -1034,9 +1042,6 @@ export default function HomeScreen() {
       return;
     }
     if (Constants.executionEnvironment === "storeClient") {
-      show(
-        "Expo Go'da cihaz push bildirimi kullanılamıyor. Uygulama içi bildirimleri kullanabilirsin.",
-      );
       return;
     }
     try {
@@ -1387,6 +1392,7 @@ export default function HomeScreen() {
                 setSelectedAudience("women");
                 setCategoryFilter(null);
                 setSelectedServiceId(null);
+                setSelectedBarberId(null);
                 setSelectedSlot(null);
               }}
             >
@@ -1481,7 +1487,7 @@ export default function HomeScreen() {
               </TouchableOpacity>
             </View>
             <ShopMap
-              shops={shops}
+              shops={visibleShops}
               selectedId={selectedShopId}
               userLocation={userLocation}
               onSelect={(shop) => selectShopForBooking(shop.id)}
@@ -1491,12 +1497,17 @@ export default function HomeScreen() {
             />
             {!shopsQuery.isLoading &&
               !shopsQuery.isError &&
-              shops.length === 0 && (
+              visibleShops.length === 0 && (
                 <View style={styles.empty}>
-                  <Text style={styles.emptyTitle}>İlk salonu sen ekle</Text>
+                  <Text style={styles.emptyTitle}>
+                    {selectedAudience
+                      ? "Bu kategoriye uygun salon bulunamadı"
+                      : "İlk salonu sen ekle"}
+                  </Text>
                   <Text style={styles.muted}>
-                    Giriş yapıp “Salonunu aç” ile işletme profilini
-                    oluşturabilirsin.
+                    {selectedAudience
+                      ? "Farklı bir kategori seçebilir veya daha sonra tekrar deneyebilirsin."
+                      : "Giriş yapıp “Salonunu aç” ile işletme profilini oluşturabilirsin."}
                   </Text>
                   <Button
                     title="Salonunu aç"
@@ -1897,10 +1908,12 @@ export default function HomeScreen() {
                     <Text style={styles.muted}>{item.body}</Text>
                   </View>
                 ))}
-                <Button
-                  title="Cihaz push bildirimlerini aç"
-                  onPress={() => void registerNotifications()}
-                />
+                {Constants.executionEnvironment !== "storeClient" && (
+                  <Button
+                    title="Cihaz push bildirimlerini aç"
+                    onPress={() => void registerNotifications()}
+                  />
+                )}
               </>
             )}
           </>
@@ -1908,20 +1921,6 @@ export default function HomeScreen() {
 
         {page === "Salon yönetimi" && (
           <>
-            {me.data && (
-              <TouchableOpacity
-                accessibilityRole="button"
-                disabled={logout.isPending}
-                style={styles.logoutSettingsButton}
-                onPress={() => void signOut()}
-              >
-                <Text style={styles.logoutSettingsText}>
-                  {logout.isPending
-                    ? "Oturum kapatılıyor…"
-                    : "Hesaptan Çıkış Yap (Oturumu Sıfırla)"}
-                </Text>
-              </TouchableOpacity>
-            )}
             <SectionTitle
               title={
                 ownShop
@@ -2151,66 +2150,26 @@ export default function HomeScreen() {
                             />
                           ))}
                       </View>
-                      <Text style={styles.muted}>
-                        Örneklerden dokunarak ekleyebilir veya özel hizmet adı
-                        yazabilirsin.
-                      </Text>
-                      <View style={styles.slotWrap}>
-                        {SUGGESTIONS.filter(
-                          (item) =>
-                            item.audience === serviceForm.audience &&
-                            item.category === serviceForm.category,
-                        ).map((item) => (
-                          <Choice
-                            key={item.name}
-                            label={item.name}
-                            selected={false}
-                            onPress={() =>
-                              setServiceForm({
-                                ...serviceForm,
-                                name: item.name,
-                                duration: String(item.duration),
-                              })
-                            }
-                          />
-                        ))}
-                      </View>
-                      <TextInput
-                        value={serviceForm.name}
-                        onChangeText={(name) =>
-                          setServiceForm({ ...serviceForm, name })
-                        }
-                        placeholder="Hizmet adı"
-                        placeholderTextColor="#8C9187"
-                        style={styles.input}
-                      />
                       <View style={styles.inline}>
-                        <View style={[styles.inputWithSuffix, { flex: 1 }]}>
-                          <TextInput
-                            value={serviceForm.price}
-                            onChangeText={(price) =>
-                              setServiceForm({ ...serviceForm, price })
-                            }
-                            placeholder="Fiyat"
-                            placeholderTextColor="#8C9187"
-                            keyboardType="decimal-pad"
-                            style={styles.suffixInput}
-                          />
-                          <Text style={styles.inputSuffix}>₺</Text>
-                        </View>
-                        <View style={[styles.inputWithSuffix, { flex: 1 }]}>
-                          <TextInput
-                            value={serviceForm.duration}
-                            onChangeText={(duration) =>
-                              setServiceForm({ ...serviceForm, duration })
-                            }
-                            placeholder="Süre"
-                            placeholderTextColor="#8C9187"
-                            keyboardType="number-pad"
-                            style={styles.suffixInput}
-                          />
-                          <Text style={styles.inputSuffix}>dk.</Text>
-                        </View>
+                        <TextInput
+                          value={serviceForm.name}
+                          onChangeText={(name) =>
+                            setServiceForm({ ...serviceForm, name })
+                          }
+                          placeholder="Hizmet adı"
+                          placeholderTextColor="#8C9187"
+                          style={[styles.input, { flex: 1, minWidth: 0 }]}
+                        />
+                        <TextInput
+                          value={serviceForm.price}
+                          onChangeText={(price) =>
+                            setServiceForm({ ...serviceForm, price })
+                          }
+                          placeholder="Fiyat (₺)"
+                          placeholderTextColor="#8C9187"
+                          keyboardType="decimal-pad"
+                          style={[styles.input, { flex: 1, minWidth: 0 }]}
+                        />
                       </View>
                       <Button
                         title={
@@ -2228,7 +2187,7 @@ export default function HomeScreen() {
                             priceKurus: Math.round(
                               Number(serviceForm.price.replace(",", ".")) * 100,
                             ),
-                            durationMinutes: Number(serviceForm.duration),
+                            durationMinutes: 30,
                           })
                         }
                       />
@@ -2242,7 +2201,6 @@ export default function HomeScreen() {
                               category: s.category,
                               name: s.name,
                               price: String(s.priceKurus / 100),
-                              duration: String(s.durationMinutes),
                             });
                           }}
                           style={styles.service}
@@ -2370,7 +2328,7 @@ export default function HomeScreen() {
                           }}
                           placeholder="Açılış saati (09:00)"
                           placeholderTextColor="#8C9187"
-                          style={[styles.input, { flex: 1 }]}
+                          style={[styles.input, { flex: 1, minWidth: 0 }]}
                         />
                         <TextInput
                           value={hourFormForDisplay.closesAt}
@@ -2383,26 +2341,18 @@ export default function HomeScreen() {
                           }}
                           placeholder="Kapanış saati (18:00)"
                           placeholderTextColor="#8C9187"
-                          style={[styles.input, { flex: 1 }]}
+                          style={[styles.input, { flex: 1, minWidth: 0 }]}
                         />
+                        <View
+                          style={[
+                            styles.inputWithSuffix,
+                            { flex: 1, minWidth: 0 },
+                          ]}
+                        >
+                          <Text style={styles.suffixInput}>{SLOT_MINUTES}</Text>
+                          <Text style={styles.inputSuffix}>dk.</Text>
+                        </View>
                       </View>
-                      <TextInput
-                        value={hourFormForDisplay.slotMinutes}
-                        onChangeText={(slotMinutes) => {
-                          setHourForm({
-                            ...hourFormForDisplay,
-                            slotMinutes,
-                          });
-                          setHourFormContext({
-                            shopId: ownShop.id,
-                            weekday: hourFormForDisplay.weekday,
-                          });
-                        }}
-                        placeholder="Randevu aralığı (dakika, ör. 30)"
-                        placeholderTextColor="#8C9187"
-                        keyboardType="number-pad"
-                        style={styles.input}
-                      />
                       <Button
                         title="Saatleri kaydet"
                         onPress={() =>
@@ -2411,7 +2361,7 @@ export default function HomeScreen() {
                             weekday: Number(hourFormForDisplay.weekday),
                             opensAt: hourFormForDisplay.opensAt,
                             closesAt: hourFormForDisplay.closesAt,
-                            slotMinutes: Number(hourFormForDisplay.slotMinutes),
+                            slotMinutes: SLOT_MINUTES,
                           })
                         }
                       />
@@ -2902,21 +2852,6 @@ const styles = StyleSheet.create({
     borderWidth: 1,
   },
   logoutCompactText: { color: "#B42318", fontSize: 11, fontWeight: "800" },
-  logoutSettingsButton: {
-    padding: 13,
-    marginBottom: 14,
-    borderRadius: 12,
-    alignItems: "center",
-    backgroundColor: "#FDE8E7",
-    borderColor: "#F2B8B5",
-    borderWidth: 1,
-  },
-  logoutSettingsText: {
-    color: "#B42318",
-    fontSize: 12,
-    fontWeight: "800",
-    textAlign: "center",
-  },
   hero: {
     backgroundColor: C.olive,
     alignItems: "center",
